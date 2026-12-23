@@ -142,7 +142,7 @@ func runSocksMode(parent context.Context, doc *conf.Doc, cfg relay.Config, addrs
 		if sni := strings.TrimSpace(doc.Str("tcp-sni", "")); sni != "" {
 			tlsConf = streamconn.ClientTLSConfig(sni, doc.Bool("tcp-insecure", false))
 		}
-		client = relay.NewStreamPacketClient(app, relay.StreamDialer(addrs[0].String(), tlsConf), cfg)
+		client = relay.NewStreamPacketClient(app, relay.StreamDialerControl(addrs[0].String(), tlsConf, cfg.Control), cfg)
 	} else if tp == yamabikoTransportAutoTCP {
 		udpCtx, udpCancel := context.WithCancel(ctx)
 		defer udpCancel()
@@ -164,7 +164,7 @@ func runSocksMode(parent context.Context, doc *conf.Doc, cfg relay.Config, addrs
 			if sni := strings.TrimSpace(doc.Str("tcp-sni", "")); sni != "" {
 				tlsConf = streamconn.ClientTLSConfig(sni, doc.Bool("tcp-insecure", false))
 			}
-			sc := relay.NewStreamPacketClient(app, relay.StreamDialer(addrs[0].String(), tlsConf), cfg)
+			sc := relay.NewStreamPacketClient(app, relay.StreamDialerControl(addrs[0].String(), tlsConf, cfg.Control), cfg)
 			if err := sc.Start(ctx); err != nil {
 				return err
 			}

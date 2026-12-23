@@ -7,6 +7,7 @@ import (
 	"errors"
 	"net"
 	"strings"
+	"syscall"
 
 	"github.com/AFK-in-RL/tsubasa/conf"
 )
@@ -27,6 +28,24 @@ import (
 // keys of the proxy for other devices are read once (there is no file to
 // watch), and the password comes from the text or from TSUBASA_PASSWORD.
 func RunProxy(ctx context.Context, config []byte, ready func(listening net.Addr)) error {
+	return RunProxyWith(ctx, config, ProxyOptions{}, ready)
+}
+
+// ProxyOptions is what a program that runs the proxy inside itself can add
+// to the configuration.
+type ProxyOptions struct {
+	// Control, where the system does not by itself keep this program's own
+	// sockets outside an adapter it has (Android: VpnService.protect, in an
+	// application that is itself the VPN), is called for every socket the
+	// proxy opens towards the exit -- the UDP session and the TCP stream --
+	// before it connects. An error from it fails that connection: a socket
+	// that cannot be kept outside must not silently loop into the adapter.
+	// Nil changes nothing (iOS, desktops).
+	Control func(network, address string, c syscall.RawConn) error
+}
+
+// RunProxyWith is RunProxy with opt.
+func RunProxyWith(ctx context.Context, config []byte, opt ProxyOptions, ready func(listening net.Addr)) error {
 	doc, err := conf.Parse(config)
 	if err != nil {
 		return err
@@ -39,5 +58,9 @@ func RunProxy(ctx context.Context, config []byte, ready func(listening net.Addr)
 	if err != nil {
 		return err
 	}
-	return runSocksMode(ctx, doc, pre.cfg, pre.addrs, pre.exitNames, listen, "", ready)
+	cfg := pre.cfg
+	if opt.Control != nil {
+		cfg.Control = opt.Control
+	}
+	return runSocksMode(ctx, doc, cfg, pre.addrs, pre.exitNames, listen, "", ready)
 }

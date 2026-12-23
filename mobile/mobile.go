@@ -39,6 +39,23 @@ var state struct {
 // and leaves nothing running, if the configuration is wrong, if a proxy is
 // running already, or if the tunnel has not come up within twenty seconds.
 func Start(config string) error {
+	return start(config, nil)
+}
+
+// StartProtected is Start inside an application that is itself the system's
+// VPN and is not kept outside its own adapter (Android's VpnService, as in a
+// Clash client that runs this proxy beside its own engine): every socket the
+// proxy opens towards the exit is first given to p.Protect, and a refusal
+// fails that connection rather than letting it loop into the adapter. p must
+// not be nil.
+func StartProtected(config string, p Protector) error {
+	if p == nil {
+		return errors.New("no protector was given")
+	}
+	return start(config, p)
+}
+
+func start(config string, p Protector) error {
 	state.Lock()
 	if state.cancel != nil {
 		state.Unlock()
@@ -52,7 +69,8 @@ func Start(config string) error {
 	ready := make(chan string, 1)
 	failed := make(chan error, 1)
 	go func() {
-		err := yamabiko.RunProxy(ctx, []byte(config), func(a net.Addr) { ready <- a.String() })
+		err := yamabiko.RunProxyWith(ctx, []byte(config), yamabiko.ProxyOptions{Control: protectControl(p)},
+			func(a net.Addr) { ready <- a.String() })
 		state.Lock()
 		if state.done == done { // not stopped and started again meanwhile
 			state.cancel, state.listening = nil, ""
