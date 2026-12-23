@@ -7,8 +7,11 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"log"
 	"runtime/debug"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/AFK-in-RL/tsubasa/relay"
@@ -30,6 +33,39 @@ type PacketFlow interface {
 	// bytes are valid during the call alone: an implementation that keeps
 	// them copies them.
 	WritePacket(packet []byte)
+}
+
+// Protector keeps one of this program's own sockets outside the adapter, on
+// a system that does not do so by itself: Android's VpnService.protect. It
+// is called with the socket's file descriptor before the socket connects,
+// for every socket the tunnel opens outside the adapter. Returning false
+// fails that connection rather than letting it ride in the tunnel.
+type Protector interface {
+	Protect(fd int) bool
+}
+
+// protectControl is a Protector as the net.Dialer.Control the tunnel's
+// sockets are opened through.
+func protectControl(p Protector) func(network, address string, c syscall.RawConn) error {
+	if p == nil {
+		return nil
+	}
+	return func(network, address string, c syscall.RawConn) error {
+		var refused bool
+		err := c.Control(func(fd uintptr) {
+			refused = !p.Protect(int(fd))
+		})
+		if err != nil {
+			log.Printf("yamabiko: protect: %s socket to %s: %v", network, address, err)
+			return err
+		}
+		if refused {
+			err = fmt.Errorf("protect refused the %s socket to %s: it would ride in the tunnel", network, address)
+			log.Printf("yamabiko: %v", err)
+			return err
+		}
+		return nil
+	}
 }
 
 var tunnel struct {
@@ -80,7 +116,26 @@ func (d *flowDevice) Close() error                 { return nil }
 // It returns an error, and leaves nothing running, if the configuration is
 // wrong, if a tunnel is running already, or if the tunnel has not come up
 // within twenty seconds.
+//
+// StartTunnel is for a system that keeps this program's own sockets outside
+// the adapter by itself (iOS). Where it does not (Android), the service
+// calls StartTunnelProtected with its VpnService.protect instead.
 func StartTunnel(config, stateDir string, flow PacketFlow) (string, error) {
+	return startTunnel(config, stateDir, flow, nil)
+}
+
+// StartTunnelProtected is StartTunnel where every socket the tunnel opens
+// outside the adapter -- to the server, for the checks of exits and nodes,
+// for what goes direct, and for the domestic resolvers -- is first given to
+// p.Protect, and a refusal fails that connection. p must not be nil.
+func StartTunnelProtected(config, stateDir string, flow PacketFlow, p Protector) (string, error) {
+	if p == nil {
+		return "", errors.New("no protector was given")
+	}
+	return startTunnel(config, stateDir, flow, p)
+}
+
+func startTunnel(config, stateDir string, flow PacketFlow, p Protector) (string, error) {
 	if flow == nil {
 		return "", errors.New("no adapter was given")
 	}
@@ -105,7 +160,8 @@ func StartTunnel(config, stateDir string, flow PacketFlow) (string, error) {
 	ready := make(chan up, 1)
 	failed := make(chan error, 1)
 	go func() {
-		err := yamabiko.RunTunnel(ctx, []byte(config), dev, yamabiko.TunnelOptions{StateDir: stateDir},
+		err := yamabiko.RunTunnel(ctx, []byte(config), dev,
+			yamabiko.TunnelOptions{StateDir: stateDir, Control: protectControl(p)},
 			func(s yamabiko.TunnelSettings, t *yamabiko.Tunnel) { ready <- up{s, t} })
 		tunnel.Lock()
 		if tunnel.done == done { // not stopped and started again meanwhile

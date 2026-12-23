@@ -16,6 +16,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/AFK-in-RL/tsubasa/conf"
@@ -76,6 +77,15 @@ type TunnelOptions struct {
 	// desk's probes found, and the copies of the lists named by address,
 	// are kept between runs. Empty keeps nothing, and fetches no list.
 	StateDir string
+	// Control, where the system does not by itself keep this program's own
+	// sockets outside the adapter (Android: VpnService.protect), is called
+	// for every socket the tunnel opens outside the adapter -- to the
+	// server, for the checks of exits and nodes, for what goes direct, and
+	// for the domestic resolvers -- before it connects. An error from it
+	// fails that connection: a socket that cannot be kept outside must not
+	// silently ride in the tunnel. Nil where the system keeps the program's
+	// sockets outside on its own (iOS).
+	Control func(network, address string, c syscall.RawConn) error
 }
 
 // Tunnel is a running tunnel, as RunTunnel's ready is given it.
@@ -168,13 +178,19 @@ func RunTunnel(ctx context.Context, config []byte, dev relay.PacketIO, opt Tunne
 	if err != nil {
 		return err
 	}
-	// The system keeps this program's own sockets outside its adapter: none is
-	// bound to an interface, and none needs a route.
+	// The sockets this program opens outside the adapter -- to the server,
+	// for the checks, for what goes direct -- go through opt.Control where
+	// the system does not keep them outside on its own (Android's
+	// VpnService.protect); where it does (iOS), Control is nil and none is
+	// bound to an interface or needs a route.
 	cfg := pre.cfg
-	cfg.Control, probeControl = nil, nil
+	cfg.Control = opt.Control
+	prevProbeControl := probeControl
+	probeControl = opt.Control
+	defer func() { probeControl = prevProbeControl }()
 	nodes, exitNames, addrs := pre.nodes, pre.exitNames, pre.addrs
 	activeNode, haveNode, activeNodeBuild := pre.activeNode, pre.haveNode, pre.activeNodeBuild
-	activeNodeBuild.Cfg.Control = nil
+	activeNodeBuild.Cfg.Control = opt.Control
 
 	tunPrefix, tun6 := tunAddrs(doc) // validated by prepare
 	mtu := tunMTU(doc)
@@ -216,7 +232,7 @@ func RunTunnel(ctx context.Context, config []byte, dev relay.PacketIO, opt Tunne
 	toApps := sys.toApps
 
 	// Direct connections end in a stack here and are opened again outside.
-	outside, err := netstack.New(uint32(mtu), outsideDialer, toApps)
+	outside, err := netstack.New(uint32(mtu), outsideDialerFor(opt.Control), toApps)
 	if err != nil {
 		return fmt.Errorf("direct engine: %v", err)
 	}
@@ -266,7 +282,7 @@ func RunTunnel(ctx context.Context, config []byte, dev relay.PacketIO, opt Tunne
 		desk, err = newDesk(deskParts{
 			cfg: nc, rules: rules, direct: direct, skip: skip, refuse6: blockIPv6(doc), carry6: carryIPv6(doc),
 			write: toApps, hosts: dr, logf: log.Printf,
-			domesticDial: (&net.Dialer{}).DialContext,
+			domesticDial: (&net.Dialer{Control: opt.Control}).DialContext,
 			probeDial: func(ctx context.Context, network, address string) (net.Conn, error) {
 				c, err := inside.DialContext(ctx, network, address)
 				if err != nil {
@@ -339,7 +355,7 @@ func RunTunnel(ctx context.Context, config []byte, dev relay.PacketIO, opt Tunne
 		if sni := strings.TrimSpace(doc.Str("tcp-sni", "")); sni != "" {
 			tlsConf = streamconn.ClientTLSConfig(sni, insecure)
 		}
-		client = relay.NewStreamPacketClient(port, relay.StreamDialer(addrs[0].String(), tlsConf), cfg)
+		client = relay.NewStreamPacketClient(port, relay.StreamDialerControl(addrs[0].String(), tlsConf, cfg.Control), cfg)
 	default:
 		client = relay.NewPacketClient(port, addrs, cfg, keepalive)
 	}
@@ -599,6 +615,16 @@ func insideResolver(dns []netip.Addr, probe []names.Server) netip.AddrPort {
 // outsideDialer opens what a tunnel sends out from here. A variable for the
 // tests, whose site is on this host's loopback.
 var outsideDialer netstack.Dialer = &net.Dialer{Timeout: 15 * time.Second}
+
+// outsideDialerFor is the dialer a tunnel sends direct connections out with:
+// its own, carrying control, where the system needs each socket kept outside
+// the adapter by hand; the shared one where it does not.
+func outsideDialerFor(control func(network, address string, c syscall.RawConn) error) netstack.Dialer {
+	if control == nil {
+		return outsideDialer
+	}
+	return &net.Dialer{Timeout: 15 * time.Second, Control: control}
+}
 
 // listsTLS is what the keeper of the lists trusts, where the adapter is the
 // system's; nil is what the system trusts. Tests set it.
