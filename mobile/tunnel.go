@@ -25,7 +25,7 @@ import (
 // (PacketFlow.WritePacket). It is the same code the command runs with an
 // adapter of its own: yamabiko.RunTunnel.
 //
-// One tunnel runs at a time, and not beside the proxy of Start.
+// One tunnel runs at a time, and not beside a proxy (Start, Proxy).
 
 // PacketFlow is the system's adapter, as the VPN service holds it.
 type PacketFlow interface {
@@ -47,6 +47,11 @@ type Protector interface {
 // protectControl is a Protector as the net.Dialer.Control the tunnel's
 // sockets are opened through.
 func protectControl(p Protector) func(network, address string, c syscall.RawConn) error {
+	return protectControlLog(p, log.Printf)
+}
+
+// protectControlLog is protectControl, telling logf of what was refused.
+func protectControlLog(p Protector, logf func(string, ...any)) func(network, address string, c syscall.RawConn) error {
 	if p == nil {
 		return nil
 	}
@@ -56,12 +61,12 @@ func protectControl(p Protector) func(network, address string, c syscall.RawConn
 			refused = !p.Protect(int(fd))
 		})
 		if err != nil {
-			log.Printf("yamabiko: protect: %s socket to %s: %v", network, address, err)
+			logf("yamabiko: protect: %s socket to %s: %v", network, address, err)
 			return err
 		}
 		if refused {
 			err = fmt.Errorf("protect refused the %s socket to %s: it would ride in the tunnel", network, address)
-			log.Printf("yamabiko: %v", err)
+			logf("yamabiko: %v", err)
 			return err
 		}
 		return nil

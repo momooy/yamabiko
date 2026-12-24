@@ -9,6 +9,12 @@ tunnel is what the trial's own screen fetches.
   `Listening()`, `LastError()`, `Logs()`, `Version()`, in types gomobile can
   bind. It runs the same code the `yamabiko` command runs for a configuration
   with `socks-listen` set.
+- `proxy.go` is the same as an object, for an application that needs several
+  at once: `NewProxy(logger)`, then `Start`, `Stop`, `Wait`, `Running`,
+  `Listening` and `LastError` of each, and `CheckProxy(config)`, which reads a
+  configuration without starting anything. `StartOnDemand` listens at once and
+  has a tunnel only while there is use for it. The Clash client for Android
+  runs one so for each node of a subscription.
 - `trial/` is a Flutter application with one screen, in English and Chinese: a
   configuration, Start and Stop, a fetch through the proxy with its time and
   rate, the log, and a report to paste into an issue.

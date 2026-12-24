@@ -310,7 +310,7 @@ func Main() {
 	if socksAddr := strings.TrimSpace(doc.Str("socks-listen", "")); socksAddr != "" {
 		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 		defer stop()
-		if err := runSocksMode(ctx, doc, cfg, addrs, exitNames, socksAddr, path, nil); err != nil {
+		if err := runSocksMode(ctx, doc, cfg, addrs, exitNames, socksAddr, path, log.Printf, nil); err != nil {
 			log.Fatalf("yamabiko: socks mode: %v", err)
 		}
 		return

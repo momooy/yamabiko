@@ -5,11 +5,14 @@ package yamabiko
 import (
 	"context"
 	"errors"
+	"log"
 	"net"
 	"strings"
 	"syscall"
+	"time"
 
 	"github.com/AFK-in-RL/tsubasa/conf"
+	"github.com/AFK-in-RL/tsubasa/relay"
 )
 
 // RunProxy runs the proxy mode of a configuration given as text: what the
@@ -42,9 +45,54 @@ type ProxyOptions struct {
 	// that cannot be kept outside must not silently loop into the adapter.
 	// Nil changes nothing (iOS, desktops).
 	Control func(network, address string, c syscall.RawConn) error
+	// Logf, if set, takes this proxy's messages in place of the standard
+	// logger, a message a call and without a time: a program that runs
+	// several proxies tells by it which of them speaks. It is called from
+	// several goroutines at once.
+	Logf func(format string, args ...any)
+	// IdleAfter, if not zero, makes the tunnel come and go with its use. The
+	// proxy listens at once, before the exit has been heard of; the first
+	// connection it is given makes the tunnel and waits for it, and once it
+	// has carried no connection for this long the tunnel is closed. Until
+	// then, and from then on, nothing is sent and no socket is opened towards
+	// the exit: a tunnel that is up asks the way out of the system every
+	// second and the exit every keepalive, used or not, and on a phone that
+	// is the battery's. An exit that cannot be reached fails the connections
+	// given to the proxy, and does not end it. The control plane and the
+	// metrics are a tunnel's own: a configuration that asks for either keeps
+	// its tunnel up, as without this.
+	IdleAfter time.Duration
 }
 
-// RunProxyWith is RunProxy with opt.
+// CheckProxy says what RunProxyWith would find wrong with a configuration
+// before it opens a socket: the text, the keys and their values, and that it
+// is one for the proxy mode. It resolves no name, derives no key and logs
+// nothing, so it is cheap enough for every reading of a subscription. An error
+// may quote the configuration.
+func CheckProxy(config []byte) error {
+	doc, err := conf.Parse(config)
+	if err != nil {
+		return err
+	}
+	if strings.TrimSpace(doc.Str("socks-listen", "")) == "" {
+		return errNoSocksListen
+	}
+	return validateYamabikoDoc(doc)
+}
+
+var errNoSocksListen = errors.New("the configuration sets no socks-listen: only the proxy mode runs this way")
+
+// lineWriter hands what a log.Logger writes to a Logf.
+type lineWriter func(format string, args ...any)
+
+func (w lineWriter) Write(p []byte) (int, error) {
+	w("%s", strings.TrimRight(string(p), "\n"))
+	return len(p), nil
+}
+
+// RunProxyWith is RunProxy with opt. Any number of them can run at once in a
+// process, each on an address of its own: what they share is the memory of the
+// keys derived (pskFor), which is locked, and, without Logf, the log.
 func RunProxyWith(ctx context.Context, config []byte, opt ProxyOptions, ready func(listening net.Addr)) error {
 	doc, err := conf.Parse(config)
 	if err != nil {
@@ -52,15 +100,62 @@ func RunProxyWith(ctx context.Context, config []byte, opt ProxyOptions, ready fu
 	}
 	listen := strings.TrimSpace(doc.Str("socks-listen", ""))
 	if listen == "" {
-		return errors.New("the configuration sets no socks-listen: only the proxy mode runs this way")
+		return errNoSocksListen
 	}
-	pre, err := prepare(doc, false)
+	if opt.IdleAfter > 0 && !doc.Has("control") && !doc.Has("metrics") {
+		return runOnDemand(ctx, doc, opt, listen, ready)
+	}
+	// An address that is taken is found out here, and not only once a session
+	// has been made with the exit: a program that tries again and again would
+	// make one each time. The address is let go again, for it to refuse
+	// connections until there is somewhere to send them.
+	if ln, err := net.Listen("tcp", listen); err != nil {
+		return err
+	} else {
+		_ = ln.Close()
+	}
+	cfg, pre, logf, err := opt.prepare(doc)
 	if err != nil {
 		return err
+	}
+	return runSocksMode(ctx, doc, cfg, pre.addrs, pre.exitNames, listen, "", logf, ready)
+}
+
+// prepare is prepare for the proxy mode, with the sockets and the messages
+// going where opt says.
+func (opt ProxyOptions) prepare(doc *conf.Doc) (relay.Config, *prepared, func(string, ...any), error) {
+	logf := opt.logf()
+	pre, err := prepare(doc, false)
+	if err != nil {
+		return relay.Config{}, nil, logf, err
 	}
 	cfg := pre.cfg
 	if opt.Control != nil {
 		cfg.Control = opt.Control
 	}
-	return runSocksMode(ctx, doc, cfg, pre.addrs, pre.exitNames, listen, "", ready)
+	if opt.Logf != nil {
+		if cfg.Logger != nil { // verbose = true
+			cfg.Logger = log.New(lineWriter(logf), "", 0)
+			cfg.Calib.Logger = cfg.Logger
+		}
+		if cfg.OnReport != nil {
+			cfg.OnReport = func(s string) { logf("%s", s) }
+		}
+		if cfg.OnSession != nil {
+			// relay.WarnPackets, which says it at length and to the standard logger.
+			cfg.OnSession = func(exit string, streams bool) {
+				if !streams {
+					logf("yamabiko: WARNING: the exit (%s) takes no streams: TCP goes as packets and will be slow; run tsubasa-tun there with -streams", exit)
+				}
+			}
+		}
+	}
+	return cfg, pre, logf, nil
+}
+
+func (opt ProxyOptions) logf() func(string, ...any) {
+	if opt.Logf != nil {
+		return opt.Logf
+	}
+	return log.Printf
 }

@@ -6,7 +6,6 @@ import (
 	"context"
 	"crypto/tls"
 	"errors"
-	"log"
 	"net"
 	"strings"
 	"time"
@@ -88,30 +87,43 @@ func (d streamDialer) DialContext(ctx context.Context, network, addr string) (ne
 	return d.fallback.DialContext(ctx, network, addr)
 }
 
-// runSocksMode runs yamabiko as a local SOCKS5/HTTP proxy with NO TUN (no admin
-// needed): a gVisor netstack originates each proxied connection's IP packets out
-// over the tsubasa tunnel, and the SOCKS/HTTP inbound feeds it. v1 uses the
-// legacy exits/server (addrs[0]) and all non-node transports.
-//
-// It runs until parent is done or the inbound fails. ready, when not nil, is
-// called once the inbound is listening, with the address it listens on.
-func runSocksMode(parent context.Context, doc *conf.Doc, cfg relay.Config, addrs []*net.UDPAddr, exitNames []string, socksAddr, cfgPath string, ready func(net.Addr)) error {
+// socksSession is a tunnel to the exit and what sends a proxied connection
+// through it.
+type socksSession struct {
+	client relay.Transport
+	dialer streamDialer
+	close  func() // ends it, and returns when its wire is closed
+}
+
+// openSocksSession makes the session of the proxy mode, and returns once the
+// exit has answered. It lasts until parent is done or close is called. A
+// gVisor netstack originates each proxied connection's IP packets out over the
+// tunnel where the exit takes no streams. logf takes its messages.
+func openSocksSession(parent context.Context, doc *conf.Doc, cfg relay.Config, addrs []*net.UDPAddr, logf func(string, ...any)) (_ *socksSession, err error) {
 	if len(addrs) == 0 {
-		return errors.New("socks-listen needs exits/server (nodes not supported in socks mode yet)")
+		return nil, errors.New("socks-listen needs exits/server (nodes not supported in socks mode yet)")
 	}
 	ctx, stop := context.WithCancel(parent)
-	defer stop()
+	var ns *netstack.Originator
+	defer func() {
+		if err != nil {
+			stop()
+			if ns != nil {
+				ns.Close()
+			}
+		}
+	}()
 
 	localPfx, local6 := tunAddrs(doc) // validated at startup
 
 	resolver, err := parseIPv4ConfigAddr("apps.smart-dns", doc.Str("apps.smart-dns", "1.1.1.1"), "1.1.1.1")
 	if err != nil {
-		return err
+		return nil, err
 	}
 	mtu := uint32(tunMTU(doc))
 
 	q := make(chan []byte, 512)
-	ns, err := netstack.NewOriginator(mtu, localPfx.Addr(), resolver, func(p []byte) error {
+	ns, err = netstack.NewOriginator(mtu, localPfx.Addr(), resolver, func(p []byte) error {
 		select {
 		case q <- append([]byte(nil), p...):
 		default: // drop on overflow rather than stall the stack
@@ -119,12 +131,11 @@ func runSocksMode(parent context.Context, doc *conf.Doc, cfg relay.Config, addrs
 		return nil
 	})
 	if err != nil {
-		return err
+		return nil, err
 	}
-	defer ns.Close()
 	if local6.IsValid() { // IPv6 is carried: a target that is an IPv6 address is reached as packets too
 		if err := ns.AddAddress(local6.Addr()); err != nil {
-			return err
+			return nil, err
 		}
 	}
 	go ns.Run(ctx)
@@ -134,7 +145,7 @@ func runSocksMode(parent context.Context, doc *conf.Doc, cfg relay.Config, addrs
 	started := false
 	tp, err := parseYamabikoTransport(doc.Str("transport", "udp"))
 	if err != nil {
-		return err
+		return nil, err
 	}
 	cfg.Transport = relayTransportForYamabiko(tp)
 	if tp == yamabikoTransportTCP {
@@ -145,17 +156,18 @@ func runSocksMode(parent context.Context, doc *conf.Doc, cfg relay.Config, addrs
 		client = relay.NewStreamPacketClient(app, relay.StreamDialerControl(addrs[0].String(), tlsConf, cfg.Control), cfg)
 	} else if tp == yamabikoTransportAutoTCP {
 		udpCtx, udpCancel := context.WithCancel(ctx)
-		defer udpCancel()
+		stopAll := stop
+		stop = func() { udpCancel(); stopAll() } // where UDP is what carries, it ends with the session
 		udpCli := relay.NewPacketClient(app, addrs, cfg, doc.Dur("keepalive", 15*time.Second))
 		udpDone := make(chan error, 1)
 		go func() { udpDone <- udpCli.Start(udpCtx) }()
 		select {
 		case err := <-udpDone:
 			if err != nil {
-				return err
+				return nil, err
 			}
 			client = udpCli
-			log.Printf("yamabiko: socks transport=auto -> UDP established (%s)", addrs[0])
+			logf("yamabiko: socks transport=auto -> UDP established (%s)", addrs[0])
 		case <-time.After(8 * time.Second):
 			udpCancel()
 			<-udpDone
@@ -166,10 +178,10 @@ func runSocksMode(parent context.Context, doc *conf.Doc, cfg relay.Config, addrs
 			}
 			sc := relay.NewStreamPacketClient(app, relay.StreamDialerControl(addrs[0].String(), tlsConf, cfg.Control), cfg)
 			if err := sc.Start(ctx); err != nil {
-				return err
+				return nil, err
 			}
 			client = sc
-			log.Printf("yamabiko: socks transport=auto -> UDP timed out, using TCP (tls=%v) -> %s", tlsConf != nil, addrs[0])
+			logf("yamabiko: socks transport=auto -> UDP timed out, using TCP (tls=%v) -> %s", tlsConf != nil, addrs[0])
 		}
 		started = true
 	} else {
@@ -177,16 +189,10 @@ func runSocksMode(parent context.Context, doc *conf.Doc, cfg relay.Config, addrs
 	}
 	if !started {
 		if err := client.Start(ctx); err != nil {
-			return err
+			return nil, err
 		}
 	}
 
-	ln, err := net.Listen("tcp", socksAddr)
-	if err != nil {
-		return err
-	}
-	defer ln.Close()
-	socksDone := make(chan error, 1)
 	dialer := streamDialer{fallback: ns}
 	if do, ok := client.(datagramOpener); ok && doc.Bool("streams.udp", false) {
 		dialer.udp = do // SOCKS5 UDP as datagrams on streams, when the config says so
@@ -194,15 +200,46 @@ func runSocksMode(parent context.Context, doc *conf.Doc, cfg relay.Config, addrs
 	if so, ok := client.(streamOpener); ok && doc.Bool("streams.tcp", true) {
 		dialer.streams = so
 		if so.StreamsAvailable() {
-			log.Printf("yamabiko: the exit takes streams: proxied TCP ends here and the exit opens the connection")
+			logf("yamabiko: the exit takes streams: proxied TCP ends here and the exit opens the connection")
 		}
 	}
+	return &socksSession{client: client, dialer: dialer, close: func() {
+		stop()
+		waitWires(client)
+		ns.Close()
+	}}, nil
+}
+
+// runSocksMode runs yamabiko as a local SOCKS5/HTTP proxy with NO TUN (no admin
+// needed): the SOCKS/HTTP inbound feeds a socksSession. v1 uses the legacy
+// exits/server (addrs[0]) and all non-node transports.
+//
+// It runs until parent is done or the inbound fails. ready, when not nil, is
+// called once the inbound is listening, with the address it listens on.
+// logf takes its messages; only those of the control plane, where one is asked
+// for, go to the standard logger all the same.
+func runSocksMode(parent context.Context, doc *conf.Doc, cfg relay.Config, addrs []*net.UDPAddr, exitNames []string, socksAddr, cfgPath string, logf func(string, ...any), ready func(net.Addr)) error {
+	ctx, stop := context.WithCancel(parent)
+	defer stop()
+	session, err := openSocksSession(ctx, doc, cfg, addrs, logf)
+	if err != nil {
+		return err
+	}
+	defer session.close()
+	client := session.client
+
+	ln, err := net.Listen("tcp", socksAddr)
+	if err != nil {
+		return err
+	}
+	defer ln.Close()
+	socksDone := make(chan error, 1)
 	access, err := socksAccess(doc)
 	if err != nil {
 		return err
 	}
-	access.Logf = log.Printf
-	inbound := socks.NewServer(ln, dialer)
+	access.Logf = logf
+	inbound := socks.NewServer(ln, session.dialer)
 	if err := inbound.SetAccess(access); err != nil {
 		return err
 	}
@@ -211,7 +248,7 @@ func runSocksMode(parent context.Context, doc *conf.Doc, cfg relay.Config, addrs
 		ready(ln.Addr())
 	}
 	go watchSocksAccess(ctx, cfgPath, inbound, socksAddr)
-	log.Printf("yamabiko: SOCKS5/HTTP inbound on %s -> tsubasa exit %s (system-proxy mode, no TUN); serves %s", socksAddr, addrs[0], describeSocksAccess(socksAddr, access))
+	logf("yamabiko: SOCKS5/HTTP inbound on %s -> tsubasa exit %s (system-proxy mode, no TUN); serves %s", socksAddr, addrs[0], describeSocksAccess(socksAddr, access))
 
 	if addr := strings.TrimSpace(doc.Str("metrics", "")); addr != "" {
 		stopMetrics, err := metrics.Serve(addr, client.Stats, client.Hops)
@@ -219,7 +256,7 @@ func runSocksMode(parent context.Context, doc *conf.Doc, cfg relay.Config, addrs
 			return errors.New("metrics: " + err.Error())
 		}
 		defer stopMetrics()
-		log.Printf("yamabiko: metrics at http://%s/", addr)
+		logf("yamabiko: metrics at http://%s/", addr)
 	}
 	if addr := strings.TrimSpace(doc.Str("control", "")); addr != "" {
 		controlExits := exitNames
@@ -231,11 +268,10 @@ func runSocksMode(parent context.Context, doc *conf.Doc, cfg relay.Config, addrs
 			return errors.New("control plane: " + err.Error())
 		}
 		defer stopControl()
-		log.Printf("yamabiko: control plane at %s", where)
+		logf("yamabiko: control plane at %s", where)
 	}
 	select {
 	case <-ctx.Done():
-		waitWires(client)
 		return nil
 	case err := <-socksDone:
 		if err == nil {

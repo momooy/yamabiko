@@ -6,41 +6,29 @@
 // strings, numbers and errors), and it is the same code the command runs:
 // yamabiko.RunProxy.
 //
-// One proxy runs at a time. It opens no adapter and changes nothing of the
-// system: the application sends its own traffic to the address it listens on.
+// Start and the calls beside it are one proxy, the application's own. An
+// application that needs several at once, each to an exit of its own, makes a
+// Proxy for each. None opens an adapter or changes anything of the system: the
+// application sends its own traffic to the address a proxy listens on.
 package mobile
 
 import (
-	"context"
-	"errors"
 	"log"
-	"net"
 	"strings"
 	"sync"
-	"time"
 
 	"github.com/AFK-in-RL/tsubasa/version"
-	"github.com/AFK-in-RL/yamabiko/internal/yamabiko"
 )
 
-// startWait is how long Start waits for the tunnel and the proxy to come up.
-const startWait = 20 * time.Second
-
-var state struct {
-	sync.Mutex
-	cancel    context.CancelFunc
-	done      chan struct{} // closed when the proxy has returned
-	listening string
-	lastErr   string
-}
+// single is the proxy of the package's own calls. What it says goes to the
+// standard logger, and from there to Logs.
+var single = &Proxy{}
 
 // Start runs the proxy the configuration describes (yamabiko's own TOML, with
 // socks-listen set) and returns once it is listening. It returns an error,
 // and leaves nothing running, if the configuration is wrong, if a proxy is
 // running already, or if the tunnel has not come up within twenty seconds.
-func Start(config string) error {
-	return start(config, nil)
-}
+func Start(config string) error { return single.Start(config) }
 
 // StartProtected is Start inside an application that is itself the system's
 // VPN and is not kept outside its own adapter (Android's VpnService, as in a
@@ -48,95 +36,21 @@ func Start(config string) error {
 // proxy opens towards the exit is first given to p.Protect, and a refusal
 // fails that connection rather than letting it loop into the adapter. p must
 // not be nil.
-func StartProtected(config string, p Protector) error {
-	if p == nil {
-		return errors.New("no protector was given")
-	}
-	return start(config, p)
-}
-
-func start(config string, p Protector) error {
-	state.Lock()
-	if state.cancel != nil {
-		state.Unlock()
-		return errors.New("a proxy is running already: stop it first")
-	}
-	ctx, cancel := context.WithCancel(context.Background())
-	done := make(chan struct{})
-	state.cancel, state.done, state.listening, state.lastErr = cancel, done, "", ""
-	state.Unlock()
-
-	ready := make(chan string, 1)
-	failed := make(chan error, 1)
-	go func() {
-		err := yamabiko.RunProxyWith(ctx, []byte(config), yamabiko.ProxyOptions{Control: protectControl(p)},
-			func(a net.Addr) { ready <- a.String() })
-		state.Lock()
-		if state.done == done { // not stopped and started again meanwhile
-			state.cancel, state.listening = nil, ""
-			if err != nil {
-				state.lastErr = err.Error()
-			}
-		}
-		state.Unlock()
-		failed <- err
-		close(done)
-	}()
-
-	select {
-	case at := <-ready:
-		state.Lock()
-		if state.done == done {
-			state.listening = at
-		}
-		state.Unlock()
-		return nil
-	case err := <-failed:
-		if err == nil {
-			err = errors.New("the proxy ended before it was listening")
-		}
-		return err
-	case <-time.After(startWait):
-		cancel()
-		<-done
-		return errors.New("the tunnel did not come up in " + startWait.String())
-	}
-}
+func StartProtected(config string, p Protector) error { return single.StartProtected(config, p) }
 
 // Stop ends the proxy and returns when it has ended. It does nothing when
 // none is running.
-func Stop() {
-	state.Lock()
-	cancel, done := state.cancel, state.done
-	state.Unlock()
-	if cancel == nil {
-		return
-	}
-	cancel()
-	<-done
-}
+func Stop() { single.Stop() }
 
 // Running reports whether a proxy is running.
-func Running() bool {
-	state.Lock()
-	defer state.Unlock()
-	return state.cancel != nil
-}
+func Running() bool { return single.Running() }
 
 // Listening is the address the proxy listens on (SOCKS5 and HTTP CONNECT), or
 // nothing when none is running.
-func Listening() string {
-	state.Lock()
-	defer state.Unlock()
-	return state.listening
-}
+func Listening() string { return single.Listening() }
 
 // LastError says why the proxy last ended by itself, or nothing if it has not.
-func LastError() string {
-	state.Lock()
-	defer state.Unlock()
-	return state.lastErr
-}
+func LastError() string { return single.LastError() }
 
 // Version is the release, the wire protocol and what does the error
 // correction's arithmetic on this processor.
