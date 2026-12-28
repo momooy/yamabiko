@@ -1,7 +1,7 @@
-github.com/AFK-in-RL/tsubasa v1.310.30 h1:XZFKqmAqh2fACfISunYeby/Q6Ms1ig3iJ3BFYZLQBls=
-github.com/AFK-in-RL/tsubasa v1.310.30/go.mod h1:qgr+vqfkfo/Ru/dwOWTM4YBY8ExFkPiuJq5rxfYsC9I=
 github.com/google/btree v1.1.3 h1:CVpQJjYgC4VbzxeGVHfvZrv1ctoYCAI8vbl07Fcxlyg=
 github.com/google/btree v1.1.3/go.mod h1:qOPhT0dTNdNzV6Z/lhRX0YXUafgPLFUh+gZMl761Gm4=
+github.com/momooy/tsubasa v0.0.0-20261228114814-c723eec5cb4e h1:LYVu4bDaaLUW20Btj6RU5l/xmJwCo1KTFwpkoW2/SA0=
+github.com/momooy/tsubasa v0.0.0-20261228114814-c723eec5cb4e/go.mod h1:qgr+vqfkfo/Ru/dwOWTM4YBY8ExFkPiuJq5rxfYsC9I=
 github.com/sagernet/gvisor v0.0.0-20250811.0-sing-box-mod.1 h1:AzCE2RhBjLJ4WIWc/GejpNh+z30d5H1hwaB0nD9eY3o=
 github.com/sagernet/gvisor v0.0.0-20250811.0-sing-box-mod.1/go.mod h1:NJKBtm9nVEK3iyOYWsUlrDQuoGh4zJ4KOPhSYVidvQ4=
 golang.org/x/crypto v0.58.0 h1:COkYLr4k7nDI4r6QtMML2AfzeIswWHAJthLS6K/M/54=

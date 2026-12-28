@@ -62,6 +62,9 @@ type ProxyOptions struct {
 	// metrics are a tunnel's own: a configuration that asks for either keeps
 	// its tunnel up, as without this.
 	IdleAfter time.Duration
+	// Rest, if set, is by which the program says when the tunnel is to rest,
+	// and when to see whether it still carries.
+	Rest *Rest
 }
 
 // CheckProxy says what RunProxyWith would find wrong with a configuration
@@ -118,7 +121,7 @@ func RunProxyWith(ctx context.Context, config []byte, opt ProxyOptions, ready fu
 	if err != nil {
 		return err
 	}
-	return runSocksMode(ctx, doc, cfg, pre.addrs, pre.exitNames, listen, "", logf, ready)
+	return runSocksMode(ctx, doc, cfg, pre.addrs, pre.exitNames, listen, "", opt.Rest, logf, ready)
 }
 
 // prepare is prepare for the proxy mode, with the sockets and the messages

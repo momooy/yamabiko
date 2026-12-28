@@ -210,3 +210,25 @@ func TestDemandEndsWithTheProxy(t *testing.T) {
 		}
 	})
 }
+
+// Told that the network is back, a proxy does not sit out the pause that the
+// exit's silence before had earned it.
+func TestDemandCheckEndsThePause(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := &fakeTunnels{fail: errors.New("no network")}
+		d := newDemand(t, f)
+		for range 6 {
+			_, _ = d.DialContext(context.Background(), "tcp", "192.0.2.1:1")
+			time.Sleep(demandPauseMost)
+		}
+		_, _ = d.DialContext(context.Background(), "tcp", "192.0.2.1:1")
+		f.fail = nil
+		if _, err := d.DialContext(context.Background(), "tcp", "192.0.2.1:1"); err == nil {
+			t.Fatal("tried in the pause")
+		}
+		var rest Rest
+		defer rest.join(d)()
+		rest.Check()
+		d.dial(t).Close()
+	})
+}

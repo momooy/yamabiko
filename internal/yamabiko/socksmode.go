@@ -24,7 +24,8 @@ import (
 type originatorApp struct {
 	ns   *netstack.Originator
 	q    chan []byte
-	wake chan struct{} // WakeRead: a read that waits returns now; nil where none is asked for
+	wake chan struct{}   // WakeRead: a read that waits returns now; nil where none is asked for
+	done <-chan struct{} // the session's end
 }
 
 // WakeRead ends the wait of a ReadPacket under way, or of the next
@@ -42,8 +43,8 @@ func (a *originatorApp) ReadPacket() ([]byte, error) {
 		return p, nil
 	case <-a.wake:
 		return nil, relay.ErrNoPacket
-	case <-time.After(time.Second):
-		return nil, relay.ErrNoPacket // the relay loop re-checks its context and reads again
+	case <-a.done: // and no clock beside it: a look every second would keep a phone from sleeping
+		return nil, relay.ErrNoPacket // the relay loop checks its context
 	}
 }
 func (a *originatorApp) WritePacket(p []byte) error { a.ns.Inject(p); return nil }
@@ -99,14 +100,16 @@ type socksSession struct {
 // exit has answered. It lasts until parent is done or close is called. A
 // gVisor netstack originates each proxied connection's IP packets out over the
 // tunnel where the exit takes no streams. logf takes its messages.
-func openSocksSession(parent context.Context, doc *conf.Doc, cfg relay.Config, addrs []*net.UDPAddr, logf func(string, ...any)) (_ *socksSession, err error) {
+func openSocksSession(parent context.Context, doc *conf.Doc, cfg relay.Config, addrs []*net.UDPAddr, rest *Rest, logf func(string, ...any)) (_ *socksSession, err error) {
 	if len(addrs) == 0 {
 		return nil, errors.New("socks-listen needs exits/server (nodes not supported in socks mode yet)")
 	}
 	ctx, stop := context.WithCancel(parent)
+	leave := func() {}
 	var ns *netstack.Originator
 	defer func() {
 		if err != nil {
+			leave()
 			stop()
 			if ns != nil {
 				ns.Close()
@@ -139,7 +142,7 @@ func openSocksSession(parent context.Context, doc *conf.Doc, cfg relay.Config, a
 		}
 	}
 	go ns.Run(ctx)
-	app := &originatorApp{ns: ns, q: q, wake: make(chan struct{}, 1)}
+	app := &originatorApp{ns: ns, q: q, wake: make(chan struct{}, 1), done: ctx.Done()}
 
 	var client relay.Transport
 	started := false
@@ -159,6 +162,7 @@ func openSocksSession(parent context.Context, doc *conf.Doc, cfg relay.Config, a
 		stopAll := stop
 		stop = func() { udpCancel(); stopAll() } // where UDP is what carries, it ends with the session
 		udpCli := relay.NewPacketClient(app, addrs, cfg, doc.Dur("keepalive", 15*time.Second))
+		leave = rest.join(udpCli)
 		udpDone := make(chan error, 1)
 		go func() { udpDone <- udpCli.Start(udpCtx) }()
 		select {
@@ -169,8 +173,10 @@ func openSocksSession(parent context.Context, doc *conf.Doc, cfg relay.Config, a
 			client = udpCli
 			logf("yamabiko: socks transport=auto -> UDP established (%s)", addrs[0])
 		case <-time.After(8 * time.Second):
+			leave()
 			udpCancel()
 			<-udpDone
+			app.WakeRead() // its reader, had it just come up
 			udpCli.Wait()
 			var tlsConf *tls.Config
 			if sni := strings.TrimSpace(doc.Str("tcp-sni", "")); sni != "" {
@@ -188,6 +194,7 @@ func openSocksSession(parent context.Context, doc *conf.Doc, cfg relay.Config, a
 		client = relay.NewPacketClient(app, addrs, cfg, doc.Dur("keepalive", 15*time.Second))
 	}
 	if !started {
+		leave = rest.join(client)
 		if err := client.Start(ctx); err != nil {
 			return nil, err
 		}
@@ -204,6 +211,7 @@ func openSocksSession(parent context.Context, doc *conf.Doc, cfg relay.Config, a
 		}
 	}
 	return &socksSession{client: client, dialer: dialer, close: func() {
+		leave()
 		stop()
 		waitWires(client)
 		ns.Close()
@@ -218,10 +226,10 @@ func openSocksSession(parent context.Context, doc *conf.Doc, cfg relay.Config, a
 // called once the inbound is listening, with the address it listens on.
 // logf takes its messages; only those of the control plane, where one is asked
 // for, go to the standard logger all the same.
-func runSocksMode(parent context.Context, doc *conf.Doc, cfg relay.Config, addrs []*net.UDPAddr, exitNames []string, socksAddr, cfgPath string, logf func(string, ...any), ready func(net.Addr)) error {
+func runSocksMode(parent context.Context, doc *conf.Doc, cfg relay.Config, addrs []*net.UDPAddr, exitNames []string, socksAddr, cfgPath string, rest *Rest, logf func(string, ...any), ready func(net.Addr)) error {
 	ctx, stop := context.WithCancel(parent)
 	defer stop()
-	session, err := openSocksSession(ctx, doc, cfg, addrs, logf)
+	session, err := openSocksSession(ctx, doc, cfg, addrs, rest, logf)
 	if err != nil {
 		return err
 	}

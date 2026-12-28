@@ -30,6 +30,7 @@ type Logger interface {
 // A Proxy that has ended, or was stopped, can be started again.
 type Proxy struct {
 	logf func(format string, args ...any) // nil: the standard logger, as the command does
+	rest yamabiko.Rest
 
 	mu        sync.Mutex
 	cancel    context.CancelFunc
@@ -100,7 +101,7 @@ func (x *Proxy) start(config string, p Protector, idle time.Duration) error {
 	}
 	go func() {
 		defer cancel()
-		err := yamabiko.RunProxyWith(ctx, []byte(config), yamabiko.ProxyOptions{Control: control, Logf: x.logf, IdleAfter: idle},
+		err := yamabiko.RunProxyWith(ctx, []byte(config), yamabiko.ProxyOptions{Control: control, Logf: x.logf, IdleAfter: idle, Rest: &x.rest},
 			func(a net.Addr) { ready <- a.String() })
 		x.mu.Lock()
 		if x.done == done { // not stopped and started again meanwhile
@@ -149,6 +150,21 @@ func (x *Proxy) Stop() {
 	cancel()
 	<-done
 }
+
+// SetResting says whether the tunnel is to rest: for a phone whose screen is
+// off. It stays up, and what is sent and what arrives goes through as it
+// comes; but with nothing to carry it wakes the phone once in most of a
+// minute, and not many times a second. What the carrier's address translator
+// forgets the tunnel for sooner than that arrives with the next such time.
+// It holds for tunnels yet to come, and when the proxy is started again. A
+// tunnel over TCP (transport = "tcp") does not rest.
+func (x *Proxy) SetResting(on bool) { x.rest.Set(on) }
+
+// Check has the tunnel see at once whether it still carries, and be made again
+// if it does not: for when the screen comes on, or the system says that the
+// network is another. It returns at once, and costs one question when all is
+// well.
+func (x *Proxy) Check() { x.rest.Check() }
 
 // Wait returns when the proxy has ended, by itself or by Stop; at once when it
 // is not running.

@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/netip"
 	"sync"
 	"time"
 
@@ -43,7 +44,7 @@ func runOnDemand(parent context.Context, doc *conf.Doc, opt ProxyOptions, listen
 	access.Logf = logf
 	ctx, stop := context.WithCancel(parent)
 	defer stop()
-	ln, err := net.Listen("tcp", listen)
+	ln, err := listenTCP(ctx, listen)
 	if err != nil {
 		return err
 	}
@@ -56,10 +57,11 @@ func runOnDemand(parent context.Context, doc *conf.Doc, opt ProxyOptions, listen
 		if err != nil {
 			return nil, "", err
 		}
-		s, err := openSocksSession(ctx, doc, cfg, pre.addrs, logf)
+		s, err := openSocksSession(ctx, doc, cfg, pre.addrs, opt.Rest, logf)
 		return s, pre.addrs[0].String(), err
 	}}
 	defer d.tunnels.Wait() // each ends with ctx
+	defer opt.Rest.join(d)()
 	inbound := socks.NewServer(ln, d)
 	if err := inbound.SetAccess(access); err != nil {
 		return err
@@ -93,6 +95,28 @@ type demandDialer struct {
 	fails   int           // tunnels that did not come up since the last that did
 	retryAt time.Time     // no tunnel is tried before
 	lastErr error         // what the last of them said
+}
+
+// SetResting implements rester: without a tunnel there is nothing to rest.
+func (d *demandDialer) SetResting(bool) {}
+
+// Check implements rester: the network is another than the one the exit did
+// not answer on, or back, and the next connection tries the exit at once.
+func (d *demandDialer) Check() {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.fails, d.retryAt = 0, time.Time{}
+}
+
+// listenTCP is net.Listen without the kernel's keepalives on the loopback,
+// where no far end is ever gone without a word: every connection a phone holds
+// open through the proxy would have them wake it four times a minute.
+func listenTCP(ctx context.Context, listen string) (net.Listener, error) {
+	var lc net.ListenConfig
+	if ap, err := netip.ParseAddrPort(listen); err == nil && ap.Addr().IsLoopback() {
+		lc.KeepAlive = -1
+	}
+	return lc.Listen(ctx, "tcp", listen)
 }
 
 // demandTunnel is one tunnel, from the connection that asked for it on.
