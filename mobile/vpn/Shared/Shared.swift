@@ -9,28 +9,36 @@ enum Shared {
   /// (MobileDeriveKeys), which the extension must not derive itself.
   static let configKey = "config"
   static let keysKey = "keys"
-
-  /// What the Go runtime in the extension is told to keep within, in
-  /// megabytes. The system stops a packet tunnel extension that passes its
-  /// allowance, which developers report as about 50 MB; this figure is a
-  /// guess some way under that and has not been tried on a device.
-  static let memoryLimitMB = 36
 }
 
-/// What the application asks its extension (handleAppMessage), as JSON.
-/// "control" is a request to yamabiko's control plane, answered in the
-/// extension's own process; "logs" asks for what the core has logged since it
-/// was last asked.
-struct TunnelRequest: Codable {
-  var op: String
-  var method: String = "GET"
-  var target: String = ""
-  var body: String = ""
+/// What the application asks its extension (handleAppMessage): a request to yamabiko's
+/// control plane, answered in the extension's own process, after it has taken the keys that
+/// come with it, if any do.
+struct TunnelRequest: Sent {
+  var method: String
+  var target: String
+  var body = ""
+  var keys = ""
 }
 
-/// The answer to a "control" request: the status code and the body, as the
-/// control plane gave them.
-struct TunnelAnswer: Codable {
+/// The answer: the status code and the body, as the control plane gave them.
+struct TunnelAnswer: Sent {
   var status: Int
-  var body: String
+  var body: Data
+}
+
+/// Something that one of the two sends the other.
+protocol Sent: Codable {}
+
+extension Sent {
+  var data: Data? {
+    let coder = PropertyListEncoder()
+    coder.outputFormat = .binary  // a body may be a picture
+    return try? coder.encode(self)
+  }
+
+  init?(_ data: Data) {
+    guard let sent = try? PropertyListDecoder().decode(Self.self, from: data) else { return nil }
+    self = sent
+  }
 }

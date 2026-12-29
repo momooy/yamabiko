@@ -76,7 +76,7 @@ func validateLanes(d *conf.Doc) (map[string]string, error) {
 	if err != nil || len(lanes) == 0 {
 		return nil, err
 	}
-	if strings.TrimSpace(d.Str("socks-listen", "")) != "" {
+	if proxyListen(d) != "" {
 		return nil, fmt.Errorf("[lanes] needs the network adapter (tun-addr), not socks-listen")
 	}
 	if len(d.Strs("nodes")) == 0 {
@@ -88,24 +88,13 @@ func validateLanes(d *conf.Doc) (map[string]string, error) {
 // setLaneInConfig records the node a lane is set to, for the next run. The
 // caller holds the config lock.
 func setLaneInConfig(cfgPath, lane, node string) error {
-	d, err := conf.ParseFile(cfgPath)
-	if err != nil {
-		return err
-	}
-	f := fieldsFromDoc(d)
-	if _, ok := f.Lanes[lane]; !ok {
-		return fmt.Errorf("the config has no lane %q", lane)
-	}
-	f.Lanes[lane] = node
-	toml := composeTOML(f, d.Str("password", ""))
-	d2, err := conf.Parse([]byte(toml))
-	if err == nil {
-		err = validateYamabikoDoc(d2)
-	}
-	if err != nil {
-		return fmt.Errorf("composed config invalid: %w", err)
-	}
-	return writeFileAtomic(cfgPath, []byte(toml), 0o600)
+	return editFields(cfgPath, func(f *cfgFields) error {
+		if _, ok := f.Lanes[lane]; !ok {
+			return fmt.Errorf("the config has no lane %q", lane)
+		}
+		f.Lanes[lane] = node
+		return nil
+	})
 }
 
 // laneNet is an address rule that names a lane.
@@ -181,6 +170,9 @@ func (r *laneRouting) ofAddr(addr netip.Addr) string {
 // ofNet is the lane of the narrowest network that holds addr. A rule written
 // out stands over a list's network of the same width.
 func (r *laneRouting) ofNet(addr netip.Addr) string {
+	if names.StandIns.Contains(addr) {
+		return "" // a list may have them among a machine's own networks, and it is for the name that one is
+	}
 	lane, bits := "", -1
 	for _, n := range r.nets {
 		if n.net.Contains(addr) {

@@ -100,14 +100,3 @@ func TestProtectControlNilProtector(t *testing.T) {
 		t.Fatal("protectControl(nil) is not nil: the iOS path would change")
 	}
 }
-
-func TestStartTunnelProtectedNeedsAProtector(t *testing.T) {
-	flow := flowFunc(func([]byte) {})
-	if _, err := StartTunnelProtected("password = \"x\"\n", "", flow, nil); err == nil {
-		t.Fatal("StartTunnelProtected with no protector did not fail")
-	}
-}
-
-type flowFunc func([]byte)
-
-func (f flowFunc) WritePacket(p []byte) { f(p) }

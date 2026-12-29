@@ -2,7 +2,8 @@
 //
 // The panel's own title bar. The window has no system title bar: the bar
 // across the top of the panel is what the window is moved by, and carries
-// the three buttons a title bar has.
+// the three buttons a title bar has. On a Mac those are the system's own, which
+// the window puts at the bar's left end (macos/Runner/MainFlutterWindow.swift).
 
 import 'package:flutter/foundation.dart';
 import 'package:material_ui/material_ui.dart';
@@ -18,12 +19,45 @@ class WindowControls {
   /// Whether the window fills the screen now: the middle button then offers
   /// to restore it.
   final ValueListenable<bool> maximized;
+
+  /// Whether the system's own buttons are there, where it has some: a Mac's
+  /// go while the window has a screen to itself. Null: the bar has its own.
+  final ValueListenable<bool>? lights;
   const WindowControls(
       {required this.minimize,
       required this.toggleMaximize,
       required this.close,
       required this.startDrag,
-      required this.maximized});
+      required this.maximized,
+      this.lights});
+}
+
+/// The bar across the top, with what the window needs of it; [window] is null
+/// where the system keeps a title bar of its own.
+class TitleBar extends StatelessWidget {
+  final WindowControls? window;
+  final Widget child;
+  const TitleBar(this.window, {super.key, required this.child});
+
+  @override
+  Widget build(BuildContext context) {
+    Widget within(double left, double right, Widget child) =>
+        Padding(padding: EdgeInsets.fromLTRB(left, 8, right, 4), child: child);
+    final window = this.window, lights = window?.lights;
+    if (window == null) return within(22, 16, child);
+    return Stack(children: [
+      Positioned.fill(child: WindowDragArea(window)),
+      if (lights == null) ...[
+        within(22, 146, child), // clear of the three buttons, 46 wide each
+        Positioned(top: 0, right: 0, child: CaptionButtons(window)),
+      ] else
+        ValueListenableBuilder<bool>(
+            valueListenable: lights,
+            builder: (context, there, child) =>
+                within(there ? 98 : 22, 16, child!),
+            child: child),
+    ]);
+  }
 }
 
 /// The part of the bar that nothing else covers: dragging it moves the

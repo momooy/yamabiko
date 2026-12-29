@@ -297,3 +297,21 @@ func TestLocalNetsAreListedOnce(t *testing.T) {
 		seen[n] = true
 	}
 }
+
+// fakeDialer records the dialed target and returns one end of a pipe; the test
+// holds the other end (peer) to verify the splice.
+type fakeDialer struct {
+	target chan string
+	peer   chan net.Conn
+}
+
+func (f *fakeDialer) DialContext(_ context.Context, _, addr string) (net.Conn, error) {
+	c1, c2 := net.Pipe()
+	f.target <- addr
+	f.peer <- c2
+	return c1, nil
+}
+
+func newFakeDialer() *fakeDialer {
+	return &fakeDialer{target: make(chan string, 1), peer: make(chan net.Conn, 1)}
+}

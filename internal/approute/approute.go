@@ -20,7 +20,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/AFK-in-RL/yamabiko/internal/procmatch"
+	"github.com/AFK-in-RL/tsubasa/procmatch"
 )
 
 // Bucket is where a flow should be sent.
@@ -248,6 +248,12 @@ const (
 // NewRouter builds a classifier over a policy and a process matcher.
 func NewRouter(p *Policy, m procmatch.Matcher) *Router {
 	return &Router{policy: p, match: m, now: time.Now, cache: make(map[Tuple]*list.Element)}
+}
+
+// Has says whether a rule about addresses has addr.
+func (r *Router) Has(addr netip.Addr) bool {
+	_, ok := r.policy.MatchIP(addr)
+	return ok
 }
 
 // Decide classifies a flow by its 5-tuple, caching the result. The owning app

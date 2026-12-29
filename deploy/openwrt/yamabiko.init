@@ -1,0 +1,17 @@
+#!/bin/sh /etc/rc.common
+# yamabiko on a router with OpenWrt (deploy/yamabiko-openwrt.md). This goes to
+# /etc/init.d/yamabiko, the program to /usr/bin, its configuration to /etc/tsubasa/yamabiko.toml.
+
+USE_PROCD=1
+START=99
+STOP=10
+
+start_service() {
+	procd_open_instance
+	procd_set_param command /usr/bin/yamabiko -config /etc/tsubasa/yamabiko.toml
+	procd_set_param respawn 3600 5 0
+	procd_set_param term_timeout 20
+	procd_set_param limits nofile="1048576 1048576"
+	procd_set_param stderr 1 # the log is said there, all of it: logread -e yamabiko
+	procd_close_instance
+}

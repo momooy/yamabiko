@@ -12,6 +12,8 @@ import (
 	"strconv"
 	"sync"
 	"time"
+
+	"github.com/AFK-in-RL/tsubasa/ferry"
 )
 
 // SOCKS5 UDP ASSOCIATE (RFC 1928, section 7). The client asks over its TCP
@@ -47,6 +49,7 @@ func (s *Server) udpAssociate(ctx context.Context, c net.Conn, br *bufio.Reader,
 		return
 	}
 	defer pc.Close()
+	ferry.MakeRoom(pc)
 	bnd := pc.LocalAddr().(*net.UDPAddr)
 	rep := appendSocksAddr([]byte{0x05, 0x00, 0x00}, addrString(bnd.IP), bnd.Port)
 	if _, err := c.Write(rep); err != nil {

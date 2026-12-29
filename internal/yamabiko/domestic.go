@@ -7,7 +7,9 @@ import (
 	"errors"
 	"fmt"
 	"net/netip"
+	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 
 	"github.com/AFK-in-RL/tsubasa/conf"
@@ -115,6 +117,22 @@ func systemDomestic(physIndex int, physName string) []names.Server {
 	out := machineResolvers(physIndex, physName)
 	domesticTaken.Store(&out)
 	return plainResolvers(out)
+}
+
+// domesticNow is systemDomestic by the way out that the machine has at the
+// time: one that has joined another network asks that one's resolvers.
+func domesticNow(list []names.Server, out func() (iface, gateway string)) func() []names.Server {
+	var mu sync.Mutex
+	by, via := out()
+	return func() []names.Server {
+		mu.Lock()
+		defer mu.Unlock()
+		if iface, gw := out(); iface != "" && (iface != by || gw != via) {
+			index, _ := strconv.Atoi(iface) // Windows goes by it, the others by the name
+			by, via, list = iface, gw, systemDomestic(max(index, 1), iface)
+		}
+		return list
+	}
 }
 
 // machineResolvers is the resolvers of the machine's own network or, where

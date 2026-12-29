@@ -9,8 +9,8 @@ import (
 	"strings"
 
 	"github.com/AFK-in-RL/tsubasa/conf"
+	"github.com/AFK-in-RL/tsubasa/subscribe"
 	"github.com/AFK-in-RL/yamabiko/internal/countries"
-	"github.com/AFK-in-RL/yamabiko/internal/subscribe"
 )
 
 // fieldDefaults is what the program takes for the keys a config may leave
@@ -51,12 +51,12 @@ type cfgFields struct {
 	TunAddr     string         `json:"tun_addr"`
 	Tun         string         `json:"tun"`
 	TunMTU      int            `json:"tun_mtu"`
+	LetIn       *bool          `json:"let_in,omitempty"` // what begins at the server's side may come in
 	MTU         int            `json:"mtu"`
 	MaxRate     string         `json:"max_rate"`    // the uplink's speed, as 30M: what the streams yamabiko sends keep under
 	ConnWindow  string         `json:"conn_window"` // as 32M: how far downloads run ahead of what is read, all together
 	Transport   string         `json:"transport"`
-	TCPSNI      string         `json:"tcp_sni"`
-	TCPInsecure bool           `json:"tcp_insecure"`
+	Mode        string         `json:"mode"` // adapter or proxy; empty: a proxy where socks_listen is set
 	SocksListen string         `json:"socks_listen"`
 	Window      string         `json:"window"`
 	Policy      string         `json:"policy"`
@@ -76,7 +76,8 @@ type cfgFields struct {
 	ObfsEnabled bool           `json:"obfs_enabled"`
 	ObfsPrefix  string         `json:"obfs_prefix"`
 	Look        string         `json:"look"`      // "none", "quic" or "tls"
-	LookName    string         `json:"look_name"` // the server name the look asks for
+	LookName    string         `json:"look_name"` // the server name the look asks for; "": chosen
+	LookCut     []string       `json:"look_cut"`  // to read: the names that are cut off on the way, and not asked for
 	Domestic    string         `json:"domestic"`  // route.domestic: a country's code, or "none"
 	Direct      []string       `json:"direct"`
 	RouteRules  []string       `json:"route_rules"`
@@ -113,6 +114,7 @@ type cfgFields struct {
 	NamesEnabled  *bool    `json:"names_enabled,omitempty"`
 	NamesAuto     *bool    `json:"names_auto,omitempty"`
 	NamesRemember *bool    `json:"names_remember,omitempty"`
+	NamesAtOnce   *bool    `json:"names_at_once,omitempty"`
 	NamesDomestic []string `json:"names_domestic,omitempty"`
 	NamesProbe    []string `json:"names_probe,omitempty"`
 	NamesSubnet   string   `json:"names_subnet,omitempty"`
@@ -121,6 +123,7 @@ type cfgFields struct {
 	// stays absent, as for the names desk.
 	StreamsTCP *bool             `json:"streams_tcp,omitempty"`
 	StreamsUDP *bool             `json:"streams_udp,omitempty"`
+	StreamsH3  *bool             `json:"streams_http3,omitempty"`
 	SocksAllow []string          `json:"socks_allow,omitempty"`
 	SocksNoKey []string          `json:"socks_no_key,omitempty"`
 	SocksKeys  map[string]string `json:"socks_keys,omitempty"`
@@ -129,6 +132,8 @@ type cfgFields struct {
 	// [gateway]: absent stays absent.
 	GatewayEnabled *bool    `json:"gateway_enabled,omitempty"`
 	GatewayLAN     []string `json:"gateway_lan,omitempty"`
+	MeshDir        string   `json:"mesh_dir,omitempty"`
+	MeshFind       *bool    `json:"mesh_find,omitempty"`
 	// The subscription the nodes were last fetched from: its address, when
 	// (RFC 3339, UTC), and the nodes it gave then. Those are what the next
 	// update replaces; nodes added by hand are not among them and stay.
@@ -171,14 +176,14 @@ func fieldsFromDoc(d *conf.Doc) cfgFields {
 		},
 		Active:         d.Str("active", ""),
 		TunAddr:        d.Str("tun-addr", ""),
+		LetIn:          boolField(d, "let-in"),
 		Tun:            d.Str("tun", "yamabiko0"),
 		TunMTU:         tunMTU(d),
 		MTU:            d.Int("mtu", 1452),
 		MaxRate:        d.Str("max-rate", ""),
 		ConnWindow:     d.Str("conn-window", ""),
-		Transport:      d.Str("transport", "udp"),
-		TCPSNI:         d.Str("tcp-sni", ""),
-		TCPInsecure:    d.Bool("tcp-insecure", false),
+		Transport:      configTransport(d),
+		Mode:           d.Str("mode", ""),
 		SocksListen:    d.Str("socks-listen", ""),
 		Window:         d.Str("window", "auto"),
 		Policy:         d.Str("policy", "auto"),
@@ -196,7 +201,7 @@ func fieldsFromDoc(d *conf.Doc) cfgFields {
 		FECHARQ:        d.Bool("fec.harq", true),
 		CCEnabled:      d.Bool("cc.enabled", false),
 		ObfsEnabled:    d.Bool("obfs.enabled", false),
-		ObfsPrefix:     d.Str("obfs.prefix", "none"),
+		ObfsPrefix:     d.Str("obfs.prefix", ""),
 		Look:           lookField(d),
 		LookName:       strings.TrimSpace(d.Str("look-name", "")),
 		Domestic:       home,
@@ -220,16 +225,20 @@ func fieldsFromDoc(d *conf.Doc) cfgFields {
 		NamesEnabled:   boolField(d, "names.enabled"),
 		NamesAuto:      boolField(d, "names.auto"),
 		NamesRemember:  boolField(d, "names.remember"),
+		NamesAtOnce:    boolField(d, "names.at-once"),
 		NamesDomestic:  strsField(d, "names.domestic"),
 		NamesProbe:     strsField(d, "names.probe"),
 		NamesSubnet:    d.Str("names.subnet", ""),
 		NamesStale:     d.Str("names.serve-stale", ""),
 		StreamsTCP:     boolField(d, "streams.tcp"),
 		StreamsUDP:     boolField(d, "streams.udp"),
+		StreamsH3:      boolField(d, "streams.http3"),
 		SocksAllow:     strsField(d, "socks.allow"),
 		SocksNoKey:     strsField(d, "socks.no-key"),
 		GatewayEnabled: boolField(d, "gateway.enabled"),
 		GatewayLAN:     strsField(d, "gateway.lan"),
+		MeshDir:        d.Str("mesh.dir", ""),
+		MeshFind:       boolField(d, "mesh.find"),
 		SubURL:         d.Str("subscription.url", ""),
 		SubUpdated:     d.Str("subscription.updated", ""),
 		SubNodes:       d.Strs("subscription.nodes"),
@@ -327,6 +336,20 @@ func dnsField(d *conf.Doc) []string {
 	return append([]string{}, defaultDNS...)
 }
 
+// editFields changes the configuration by its fields. The caller holds the config
+// lock.
+func editFields(cfgPath string, change func(*cfgFields) error) error {
+	d, err := conf.ParseFile(cfgPath)
+	if err != nil {
+		return err
+	}
+	f := fieldsFromDoc(d)
+	if err := change(&f); err != nil {
+		return err
+	}
+	return writeCheckedConfig(cfgPath, composeTOML(f, d.Str("password", "")))
+}
+
 // composeTOML renders the field set as a yamabiko.toml. password (read from the
 // existing file) is re-emitted so editing via the form never drops it.
 func composeTOML(f cfgFields, password string) string {
@@ -348,13 +371,16 @@ func composeTOML(f cfgFields, password string) string {
 	if len(f.Exits) > 0 {
 		fmt.Fprintf(&b, "exits  = %s\n", arr(f.Exits))
 	}
-	if len(f.Nodes) > 0 {
+	if len(f.Nodes) > 0 || len(f.Exits) == 0 { // an empty list says that there is to be no exit
 		fmt.Fprintf(&b, "nodes  = %s\n", arr(f.Nodes))
 	}
 	if f.Active != "" {
 		fmt.Fprintf(&b, "active = %s\n", q(f.Active))
 	}
 	fmt.Fprintf(&b, "tun-addr = %s\n", q(f.TunAddr))
+	if f.LetIn != nil {
+		fmt.Fprintf(&b, "let-in = %v\n", *f.LetIn)
+	}
 	fmt.Fprintf(&b, "tun      = %s\n", q(f.Tun))
 	fmt.Fprintf(&b, "tun-mtu  = %d\n", f.TunMTU)
 	fmt.Fprintf(&b, "mtu      = %d\n", f.MTU)
@@ -369,19 +395,16 @@ func composeTOML(f cfgFields, password string) string {
 		tp = "udp"
 	}
 	fmt.Fprintf(&b, "transport = %s\n", q(tp))
-	if f.TCPSNI != "" {
-		fmt.Fprintf(&b, "tcp-sni = %s\n", q(f.TCPSNI))
-	}
-	if f.TCPInsecure {
-		fmt.Fprintf(&b, "tcp-insecure = true\n")
-	}
 	if look := strings.ToLower(strings.TrimSpace(f.Look)); look != "" && look != "none" {
 		fmt.Fprintf(&b, "look = %s\n", q(look))
 	}
 	if name := strings.TrimSpace(f.LookName); name != "" { // kept though the look is off, as a form keeps what was typed
 		fmt.Fprintf(&b, "look-name = %s\n", q(name))
 	}
-	if f.SocksListen != "" {
+	if f.Mode != "" {
+		fmt.Fprintf(&b, "mode = %s\n", q(f.Mode))
+	}
+	if f.SocksListen != "" { // kept though yamabiko is an adapter
 		fmt.Fprintf(&b, "socks-listen = %s\n", q(f.SocksListen))
 	}
 	if f.DNS != nil { // absent stays absent: the defaults apply; empty is written, and turns it off
@@ -428,7 +451,10 @@ func composeTOML(f cfgFields, password string) string {
 	}
 	fmt.Fprintf(&b, "harq = %v\n", f.FECHARQ) // on unless turned off, so an off must be written out
 	fmt.Fprintf(&b, "\n[cc]\nenabled = %v\n", f.CCEnabled)
-	fmt.Fprintf(&b, "\n[obfs]\nenabled = %v\nprefix = %s\n", f.ObfsEnabled, q(f.ObfsPrefix))
+	fmt.Fprintf(&b, "\n[obfs]\nenabled = %v\n", f.ObfsEnabled)
+	if f.ObfsPrefix != "" { // unset it goes by the wire
+		fmt.Fprintf(&b, "prefix = %s\n", q(f.ObfsPrefix))
+	}
 	fmt.Fprintf(&b, "\n[route]\n")
 	if home := strings.ToLower(strings.TrimSpace(f.Domestic)); home != "" { // left out, it is the default
 		fmt.Fprintf(&b, "domestic = %s\n", q(home))
@@ -454,7 +480,7 @@ func composeTOML(f cfgFields, password string) string {
 	}
 	fmt.Fprintf(&b, "\n[apps]\nenabled = %v\nsmart-dns = %s\ndirect = %s\nsmart = %s\nproxy = %s\n",
 		f.AppsEnabled, q(smartDNS), arr(f.AppsDirect), arr(f.AppsSmart), arr(f.AppsProxy))
-	if f.NamesEnabled != nil || f.NamesAuto != nil || f.NamesRemember != nil || f.NamesDomestic != nil || f.NamesProbe != nil || strings.TrimSpace(f.NamesSubnet) != "" || strings.TrimSpace(f.NamesStale) != "" {
+	if f.NamesEnabled != nil || f.NamesAuto != nil || f.NamesRemember != nil || f.NamesAtOnce != nil || f.NamesDomestic != nil || f.NamesProbe != nil || strings.TrimSpace(f.NamesSubnet) != "" || strings.TrimSpace(f.NamesStale) != "" {
 		b.WriteString("\n[names]\n")
 		if f.NamesEnabled != nil {
 			fmt.Fprintf(&b, "enabled = %v\n", *f.NamesEnabled)
@@ -464,6 +490,9 @@ func composeTOML(f cfgFields, password string) string {
 		}
 		if f.NamesRemember != nil {
 			fmt.Fprintf(&b, "remember = %v\n", *f.NamesRemember)
+		}
+		if f.NamesAtOnce != nil {
+			fmt.Fprintf(&b, "at-once = %v\n", *f.NamesAtOnce)
 		}
 		if f.NamesDomestic != nil {
 			fmt.Fprintf(&b, "domestic = %s\n", arr(f.NamesDomestic))
@@ -478,13 +507,16 @@ func composeTOML(f cfgFields, password string) string {
 			fmt.Fprintf(&b, "serve-stale = %s\n", q(v))
 		}
 	}
-	if f.StreamsTCP != nil || f.StreamsUDP != nil {
+	if f.StreamsTCP != nil || f.StreamsUDP != nil || f.StreamsH3 != nil {
 		b.WriteString("\n[streams]\n")
 		if f.StreamsTCP != nil {
 			fmt.Fprintf(&b, "tcp = %v\n", *f.StreamsTCP)
 		}
 		if f.StreamsUDP != nil {
 			fmt.Fprintf(&b, "udp = %v\n", *f.StreamsUDP)
+		}
+		if f.StreamsH3 != nil {
+			fmt.Fprintf(&b, "http3 = %v\n", *f.StreamsH3)
 		}
 	}
 	if f.SocksAllow != nil || f.SocksNoKey != nil {
@@ -504,6 +536,15 @@ func composeTOML(f cfgFields, password string) string {
 		if f.GatewayLAN != nil {
 			fmt.Fprintf(&b, "lan = %s\n", arr(f.GatewayLAN))
 		}
+	}
+	if f.MeshDir != "" || f.MeshFind != nil {
+		b.WriteString("\n[mesh]\n")
+	}
+	if f.MeshFind != nil {
+		fmt.Fprintf(&b, "find = %v\n", *f.MeshFind)
+	}
+	if f.MeshDir != "" {
+		fmt.Fprintf(&b, "dir = %s\n", q(f.MeshDir))
 	}
 	if len(f.Lanes) > 0 {
 		b.WriteString("\n[lanes]\n")

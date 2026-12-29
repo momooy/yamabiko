@@ -3,8 +3,6 @@
 package names
 
 import (
-	"bufio"
-	"bytes"
 	"crypto/sha256"
 	"errors"
 	"fmt"
@@ -70,28 +68,26 @@ type Rule struct {
 type Rules struct {
 	lanes    map[string]bool // the lanes a rule may name
 	exact    map[string]*Rule
-	suffix   map[string]*Rule
+	suffix   map[string]*Rule // those written out; the lists' are in listed
 	keywords []keywordRule
-	explicit map[string]bool // exact and suffix keys set by a rule written out
+	listed   listed
 	count    int
 	direct   int       // how many of them say direct
 	sum      hash.Hash // of every rule added and every list entry read, in order
 	lists    []ListUse
-	// The lists' IPv4 networks, each with its list's rule, by how many bits
-	// long they are and by their address: the narrowest that holds an address
-	// is found by asking for each length in turn.
-	nets [33]map[uint32]*Rule
+	// The lists' IPv4 networks, each with its list, by how many bits long they
+	// are and by their address: the narrowest that holds an address is found by
+	// asking for each length in turn.
+	nets [33]map[uint32]uint16
 }
 
-// ListUse is one list a rule named, and what was read of it.
+// ListUse is one list a rule named.
 type ListUse struct {
 	Value   string // as the rule writes it: a file, or an https address
 	Path    string // the file read: for an address, the copy kept of it
 	Remote  bool
-	Missing bool    // an address with no copy yet: the rule has no names until it is fetched
-	Verdict Verdict // what the rule says of the list, for its networks as for its names
-	Lane    string
-	List
+	Missing bool // an address with no copy yet: the rule has no names until it is fetched
+	Rule    Rule // what it says of the list, for its networks as for its names
 }
 
 // Lists are the lists the rules named, in the order of their rules.
@@ -105,7 +101,7 @@ type keywordRule struct {
 // NewRules returns an empty set: no name has a verdict. lanes are the lanes
 // its rules may name in place of a verdict.
 func NewRules(lanes ...string) *Rules {
-	r := &Rules{lanes: map[string]bool{}, exact: map[string]*Rule{}, suffix: map[string]*Rule{}, explicit: map[string]bool{}, sum: sha256.New()}
+	r := &Rules{lanes: map[string]bool{}, exact: map[string]*Rule{}, suffix: map[string]*Rule{}, sum: sha256.New()}
 	for _, l := range lanes {
 		r.lanes[strings.ToLower(strings.TrimSpace(l))] = true
 	}
@@ -169,7 +165,7 @@ func validName(s string) bool {
 	if s == "" || len(s) > maxNameLen {
 		return false
 	}
-	for _, label := range strings.Split(s, ".") {
+	for label := range strings.SplitSeq(s, ".") {
 		if label == "" || len(label) > 63 {
 			return false
 		}
@@ -226,13 +222,17 @@ func (r *Rules) Add(line, dir string) error {
 		if !validName(name) {
 			return fmt.Errorf("rule %q: %q is not a domain name", line, value)
 		}
-		r.set(r.exact, "="+name, name, &Rule{verdict, text, lane}, true)
+		r.set(r.exact, name, r.exact[name], &Rule{verdict, text, lane})
 	case "suffix", "domain-suffix":
 		name := cleanName(value)
 		if !validName(name) {
 			return fmt.Errorf("rule %q: %q is not a domain name", line, value)
 		}
-		r.set(r.suffix, "."+name, name, &Rule{verdict, text, lane}, true)
+		old := r.suffix[name]
+		if of, ok := r.listed.find(name); ok && old == nil {
+			old = &r.lists[of].Rule
+		}
+		r.set(r.suffix, name, old, &Rule{verdict, text, lane})
 	case "keyword", "domain-keyword":
 		word := strings.ToLower(value)
 		if word == "" || strings.ContainsAny(word, " \t") {
@@ -244,41 +244,60 @@ func (r *Rules) Add(line, dir string) error {
 		if err != nil {
 			return fmt.Errorf("rule %q: %w", line, err)
 		}
-		use.List, err = ReadList(use.Path)
+		list, err := ReadList(use.Path)
 		if use.Remote && errors.Is(err, fs.ErrNotExist) {
 			use.Missing, err = true, nil
 		}
 		if err != nil {
 			return fmt.Errorf("rule %q: %w", line, err)
 		}
-		use.Verdict, use.Lane = verdict, lane
-		r.lists = append(r.lists, use)
-		in := func(entry string) *Rule {
-			return &Rule{verdict, "list," + value + "," + says + " (" + entry + ")", lane}
+		of := uint16(len(r.lists))
+		if int(of) != len(r.lists) {
+			return fmt.Errorf("rule %q: more than %d lists", line, len(r.lists))
 		}
-		for _, n := range use.Nets { // of two lists with a network, the later has it
-			fmt.Fprintf(r.sum, "\t%s\n", n)
+		use.Rule = Rule{verdict, text, lane}
+		r.lists = append(r.lists, use)
+		var entry []byte
+		note := func(what ...string) {
+			entry = entry[:0]
+			for _, s := range what {
+				entry = append(entry, s...)
+			}
+			r.sum.Write(entry)
+		}
+		for _, n := range list.Nets { // of two lists with a network, the later has it
+			note("\t", n.String(), "\n")
 			if r.nets[n.Bits()] == nil {
-				r.nets[n.Bits()] = map[uint32]*Rule{}
+				r.nets[n.Bits()] = map[uint32]uint16{}
 			}
 			if _, there := r.nets[n.Bits()][netKey(n.Addr())]; !there {
 				r.count++
 			}
-			r.nets[n.Bits()][netKey(n.Addr())] = in(n.String())
+			r.nets[n.Bits()][netKey(n.Addr())] = of
 		}
-		for _, name := range use.Names {
-			fmt.Fprintf(r.sum, "\t%s\n", name)
-			r.set(r.suffix, "."+name, name, in(name), false)
+		for _, name := range list.Names {
+			note("\t", name, "\n")
+			if r.suffix[name] != nil {
+				continue // a list does not overrule a rule written out
+			}
+			var old *Rule
+			if was, ok := r.listed.put(name, of); ok {
+				old = &r.lists[was].Rule
+			}
+			r.counted(old, &use.Rule)
 		}
-		for _, word := range use.Keywords {
-			fmt.Fprintf(r.sum, "\t~%s\n", word)
-			r.keyword(word, in(word))
+		for _, word := range list.Keywords {
+			note("\t~", word, "\n")
+			r.keyword(strings.Clone(word), use.Rule.of(word)) // the rest of the list is not kept with it
 		}
 	default:
 		return fmt.Errorf("rule %q has no such kind %q", line, parts[0])
 	}
 	return nil
 }
+
+// of is a list's rule for one entry of it.
+func (r *Rule) of(entry string) *Rule { return &Rule{r.Verdict, r.Text + " (" + entry + ")", r.Lane} }
 
 func netKey(a netip.Addr) uint32 {
 	b := a.As4()
@@ -294,8 +313,8 @@ func (r *Rules) Net(addr netip.Addr) (*Rule, int) {
 	key := netKey(addr)
 	for bits := 32; bits >= 0; bits-- {
 		if m := r.nets[bits]; m != nil {
-			if rule := m[key&^(1<<(32-bits)-1)]; rule != nil {
-				return rule, bits
+			if of, ok := m[key&^(1<<(32-bits)-1)]; ok {
+				return &r.lists[of].Rule, bits
 			}
 		}
 	}
@@ -310,9 +329,9 @@ func (r *Rules) Networks() (outside, inside []netip.Prefix) {
 		return nil, nil
 	}
 	for bits, m := range r.nets {
-		for key, rule := range m {
+		for key, of := range m {
 			p := netip.PrefixFrom(netip.AddrFrom4([4]byte{byte(key >> 24), byte(key >> 16), byte(key >> 8), byte(key)}), bits)
-			if rule.Verdict == Direct {
+			if r.lists[of].Rule.Verdict == Direct {
 				outside = append(outside, p)
 			} else {
 				inside = append(inside, p)
@@ -352,6 +371,26 @@ func listUse(value, dir string) (ListUse, error) {
 	return ListUse{Value: value, Path: filepath.Join(dir, value)}, nil
 }
 
+// ListsIn are the lists that lines of rules name, none of them read.
+func ListsIn(lines []string, dir string) (out []ListUse, err error) {
+	for _, line := range lines {
+		parts := strings.SplitN(line, ",", 3)
+		if len(parts) != 3 || !strings.EqualFold(strings.TrimSpace(parts[0]), "list") {
+			continue
+		}
+		use, err := listUse(strings.TrimSpace(parts[1]), dir)
+		if err != nil {
+			return nil, fmt.Errorf("rule %q: %w", line, err)
+		}
+		if use.Remote {
+			_, err := os.Stat(use.Path)
+			use.Missing = errors.Is(err, fs.ErrNotExist)
+		}
+		out = append(out, use)
+	}
+	return out, nil
+}
+
 // Same reports whether r and o are the same rules, read the same way: the
 // same lines in the same order, and lists of the same names.
 func (r *Rules) Same(o *Rules) bool {
@@ -381,22 +420,20 @@ func CheckRule(line string, lanes ...string) error {
 	return r.Add(line, "")
 }
 
-func (r *Rules) set(m map[string]*Rule, key, name string, rule *Rule, explicit bool) {
-	old, there := m[name]
-	if !there {
+// set has m say rule of a name of which old was said.
+func (r *Rules) set(m map[string]*Rule, name string, old, rule *Rule) {
+	m[name] = rule
+	r.counted(old, rule)
+}
+
+func (r *Rules) counted(old, rule *Rule) {
+	if old == nil {
 		r.count++
-	} else if !explicit && r.explicit[key] {
-		return // a list does not overrule a rule written out
-	}
-	if there && old.Verdict == Direct {
+	} else if old.Verdict == Direct {
 		r.direct--
 	}
 	if rule.Verdict == Direct {
 		r.direct++
-	}
-	m[name] = rule
-	if explicit {
-		r.explicit[key] = true
 	}
 }
 
@@ -411,6 +448,10 @@ func (r *Rules) Match(name string) (Verdict, *Rule) {
 	}
 	for rest := name; rest != ""; {
 		if rule := r.suffix[rest]; rule != nil {
+			return rule.Verdict, rule
+		}
+		if of, ok := r.listed.find(rest); ok {
+			rule := r.lists[of].Rule.of(rest)
 			return rule.Verdict, rule
 		}
 		i := strings.IndexByte(rest, '.')
@@ -481,10 +522,10 @@ func ReadList(path string) (List, error) {
 // is said in the errors.
 func ParseList(from string, data []byte) (List, error) {
 	var out List
-	sc := bufio.NewScanner(bytes.NewReader(data))
-	sc.Buffer(make([]byte, 64<<10), 1<<20)
-	for n := 1; sc.Scan(); n++ {
-		line := strings.TrimSpace(strings.TrimPrefix(sc.Text(), "\xef\xbb\xbf"))
+	n := 0
+	for line := range strings.SplitSeq(string(data), "\n") { // the names are parts of that one string
+		n++
+		line = strings.TrimSpace(strings.TrimPrefix(line, "\xef\xbb\xbf"))
 		if line == "" || strings.HasPrefix(line, "#") || strings.HasPrefix(line, "//") || strings.HasPrefix(line, ";") || line == "payload:" {
 			continue
 		}
@@ -504,9 +545,6 @@ func ParseList(from string, data []byte) (List, error) {
 		if len(out.Names)+len(out.Keywords)+len(out.Nets) > maxListEntries {
 			return List{}, fmt.Errorf("%s holds more than %d entries", from, maxListEntries)
 		}
-	}
-	if err := sc.Err(); err != nil {
-		return List{}, fmt.Errorf("%s: %w", from, err)
 	}
 	if len(out.Names)+len(out.Keywords)+len(out.Nets) == 0 {
 		return List{}, fmt.Errorf("%s names no domain and no network", from)

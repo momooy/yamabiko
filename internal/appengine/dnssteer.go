@@ -6,6 +6,8 @@ import (
 	"net/netip"
 	"sync"
 	"time"
+
+	"github.com/AFK-in-RL/tsubasa/checksum"
 )
 
 const maxDNSMappings = 1 << 16
@@ -28,6 +30,7 @@ type dnsSteer struct {
 	orig     map[dnsKey]dnsVal
 	nextID   uint16
 	now      func() time.Time
+	swept    time.Time
 }
 
 type dnsKey struct {
@@ -71,6 +74,7 @@ func (s *dnsSteer) Query(pkt []byte) bool {
 	}
 
 	s.mu.Lock()
+	s.sweepLocked()
 	_, keyExists := s.orig[key]
 	willInsert := proto == 17 || !keyExists
 	if willInsert && len(s.orig) >= maxDNSMappings {
@@ -112,8 +116,7 @@ func (s *dnsSteer) Query(pkt []byte) bool {
 	if proto == 17 && key.id != origID {
 		putBE16(pkt[ihl+8:], key.id)
 	}
-	fixIPv4Checksum(pkt, ihl)
-	fixL4Checksum(pkt, ihl, proto)
+	fixChecksums(pkt, ihl, proto)
 	return true
 }
 
@@ -155,25 +158,25 @@ func (s *dnsSteer) Reply(pkt []byte) bool {
 	if proto == 17 && key.id != v.origID {
 		putBE16(pkt[ihl+8:], v.origID)
 	}
-	fixIPv4Checksum(pkt, ihl)
-	fixL4Checksum(pkt, ihl, proto)
+	fixChecksums(pkt, ihl, proto)
 	return true
 }
 
-// Cleanup drops DNS mappings idle longer than maxIdle (queries are short-lived;
-// a small window suffices). Returns how many were removed.
-func (s *dnsSteer) Cleanup(maxIdle time.Duration) int {
-	cutoff := s.now().Add(-maxIdle)
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	n := 0
+// dnsIdle is how long a mapping is kept with nothing asked or answered by it.
+const dnsIdle = 5 * time.Minute
+
+// sweepLocked drops the mappings past that, looked for as often.
+func (s *dnsSteer) sweepLocked() {
+	now := s.now()
+	if now.Sub(s.swept) < dnsIdle {
+		return
+	}
+	s.swept = now
 	for k, v := range s.orig {
-		if v.lastSeen.Before(cutoff) {
+		if now.Sub(v.lastSeen) > dnsIdle {
 			delete(s.orig, k)
-			n++
 		}
 	}
-	return n
 }
 
 // ipv4Header validates an IPv4 TCP/UDP packet and returns its header length and
@@ -222,62 +225,18 @@ func putBE16(b []byte, v uint16) {
 	b[1] = byte(v)
 }
 
-// The Internet checksum (RFC 1071), computed afresh after a rewrite.
-
-// sum16 accumulates the 16-bit one's-complement sum of b into init.
-func sum16(b []byte, init uint32) uint32 {
-	s := init
-	i := 0
-	for ; i+1 < len(b); i += 2 {
-		s += uint32(b[i])<<8 | uint32(b[i+1])
-	}
-	if i < len(b) { // odd trailing byte, padded with a zero low byte
-		s += uint32(b[i]) << 8
-	}
-	return s
-}
-
-// fold reduces a 32-bit accumulator to the 16-bit one's-complement checksum.
-func fold(s uint32) uint16 {
-	for s>>16 != 0 {
-		s = (s & 0xffff) + (s >> 16)
-	}
-	return ^uint16(s)
-}
-
-// fixIPv4Checksum recomputes the IPv4 header checksum over the first ihl bytes.
-func fixIPv4Checksum(pkt []byte, ihl int) {
-	pkt[10], pkt[11] = 0, 0
-	putBE16(pkt[10:], fold(sum16(pkt[:ihl], 0)))
-}
-
-// fixL4Checksum recomputes the TCP or UDP checksum, including the IPv4
-// pseudo-header. proto is 6 (TCP) or 17 (UDP). For UDP a computed zero is sent
-// as 0xffff, since 0 means "no checksum".
-func fixL4Checksum(pkt []byte, ihl int, proto uint8) {
+// fixChecksums has them right after a rewrite: the IPv4 header's, and that of the TCP or UDP behind it,
+// with the pseudo-header.
+func fixChecksums(pkt []byte, ihl int, proto uint8) {
+	checksum.Header(pkt)
 	l4 := pkt[ihl:]
-	var cksumOff int
-	switch proto {
-	case 6:
-		cksumOff = 16 // TCP checksum field
-	case 17:
-		cksumOff = 6 // UDP checksum field
-	default:
-		return
+	beside := uint32(proto) + uint32(len(l4))
+	switch {
+	case proto == 6 && len(l4) >= 18:
+		l4[16], l4[17] = 0, 0
+		putBE16(l4[16:], checksum.Of(beside, pkt[12:20], l4))
+	case proto == 17 && len(l4) >= 8:
+		l4[6], l4[7] = 0, 0
+		putBE16(l4[6:], checksum.UDP(beside, pkt[12:20], l4))
 	}
-	if len(l4) < cksumOff+2 {
-		return
-	}
-	l4[cksumOff], l4[cksumOff+1] = 0, 0
-
-	// Pseudo-header: src(4) + dst(4) + zero + proto + L4 length.
-	pseudo := sum16(pkt[12:20], 0)
-	pseudo += uint32(proto)
-	pseudo += uint32(len(l4))
-
-	c := fold(sum16(l4, pseudo))
-	if proto == 17 && c == 0 {
-		c = 0xffff
-	}
-	putBE16(l4[cksumOff:], c)
 }

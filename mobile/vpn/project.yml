@@ -18,7 +18,7 @@ options:
 settings:
   base:
     SWIFT_VERSION: "5.9"
-    MARKETING_VERSION: "310.30"
+    MARKETING_VERSION: "313.43"
     CURRENT_PROJECT_VERSION: "1"
     DEVELOPMENT_TEAM: ""
     CODE_SIGN_STYLE: Automatic
@@ -36,12 +36,16 @@ targets:
       # linked into each target and not embedded.
       - framework: Frameworks/Yamabiko.xcframework
         embed: false
+      # The panel and the engine it is drawn by (panel.sh).
+      - framework: Frameworks/App.xcframework
+      - framework: Frameworks/Flutter.xcframework
       - sdk: NetworkExtension.framework
       - sdk: libresolv.tbd
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: io.github.afk-in-rl.yamabikoVPN
         CODE_SIGN_ENTITLEMENTS: App/App.entitlements
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         TARGETED_DEVICE_FAMILY: "1,2"
     info:
       path: App/Info.plist
@@ -49,10 +53,19 @@ targets:
         CFBundleDisplayName: yamabiko
         CFBundleShortVersionString: $(MARKETING_VERSION)
         CFBundleVersion: $(CURRENT_PROJECT_VERSION)
-        CFBundleLocalizations: [en, zh-Hans]
+        CFBundleLocalizations: [en, zh-Hans, ja]
         ITSAppUsesNonExemptEncryption: false
         LSRequiresIPhoneOS: true
         UILaunchScreen: {}
+        UIApplicationSceneManifest:
+          UIApplicationSupportsMultipleScenes: false
+        CADisableMinimumFrameDurationOnPhone: true
+        # The line of an invitation, or of a share, is an address that opens this
+        # application, and so is a server's link: the camera offers it for the code on
+        # another machine.
+        CFBundleURLTypes:
+          - CFBundleURLName: $(PRODUCT_BUNDLE_IDENTIFIER)
+            CFBundleURLSchemes: [tsubasa, tsubasa-join, tsubasa-share]
         UISupportedInterfaceOrientations:
           - UIInterfaceOrientationPortrait
           - UIInterfaceOrientationLandscapeLeft
@@ -88,9 +101,30 @@ targets:
         NSExtension:
           NSExtensionPointIdentifier: com.apple.networkextension.packet-tunnel
           NSExtensionPrincipalClass: $(PRODUCT_MODULE_NAME).PacketTunnelProvider
+  # Goes through its pages in a simulator (Look/Look.swift).
+  Look:
+    type: bundle.ui-testing
+    platform: iOS
+    deploymentTarget: "17.0"
+    sources:
+      - Look
+    dependencies:
+      - target: YamabikoVPN
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: io.github.afk-in-rl.yamabikoVPN.look
+        GENERATE_INFOPLIST_FILE: YES
 schemes:
   YamabikoVPN:
     build:
       targets:
         YamabikoVPN: all
         YamabikoTunnel: all
+  Look:
+    build:
+      targets:
+        YamabikoVPN: all
+        Look: [test]
+    test:
+      targets:
+        - Look

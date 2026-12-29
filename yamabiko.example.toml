@@ -1,10 +1,14 @@
 # yamabiko.example.toml — annotated reference for every setting.
 # Copy, trim to what you need, and run:  yamabiko -config yamabiko.toml
-# (needs root on Linux / Administrator on Windows for TUN mode; SOCKS mode does not.)
+# (as root, or as Administrator on Windows; as a proxy, socks-listen, it needs neither)
+#
+# What is saved in the panel, or by POST /config, is in effect at once, and what is open stays open.
+# This file edited by hand is read at the next start, and so are, however they are saved: mode,
+# socks-listen, tun, tun-addr, tun-mtu, route.ipv6, conn-window, control, names.enabled, names.remember.
 
 # ── Credentials ──────────────────────────────────────────────────────────────
 # Prefer the TSUBASA_PASSWORD env var over putting it here. Required unless every
-# node below carries its own password.
+# node below carries its own.
 password = "your pre-shared key"
 
 # ── Where to connect ─────────────────────────────────────────────────────────
@@ -14,45 +18,49 @@ password = "your pre-shared key"
 #     seamless make-before-break switching between them (GUI / /switch).
 exits  = ["main=main.example:15300", "backup=backup.example:15300"]
 active = "main"   # which exit to start on
+# server = "main.example:15300"   # in place of exits, for one that needs no name
 
 # (b) nodes — structured per-node share-links; each carries its OWN
 #     server/password/transport/obfs/sni (so a subscription with heterogeneous
 #     nodes works). Takes precedence over exits. `active` selects one by #name;
-#     yamabiko starts on that one. With the adapter (tun-addr), moving to
-#     another needs no restart: connections under way finish on the old node.
+#     yamabiko starts on that one, and without it on the first to answer: they
+#     are tried in their order, a second apart. With the adapter (tun-addr),
+#     moving to another needs no restart: connections under way finish on the
+#     old node.
 #     Fetch a subscription via the GUI or:  POST /subscription?url=...
 #     It is remembered in a [subscription] table the control plane writes, so
 #     fetching again replaces what it gave before and keeps nodes added by hand.
-# nodes = ["tsubasa://pw1@main.example:443?transport=tcp&obfs=tls&sni=www.example.com#Main-TCP", "tsubasa://pw2@backup.example:15300#Backup-UDP"]
+# nodes = ["tsubasa://pw1@main.example:15300?obfs=tls#main", "tsubasa://pw2@backup.example:15300?obfs=tls#backup"]
 #     A node behind a chain of relays (tsubasa-middle) that carries the session:
 #     the address is the chain's first relay and via= the chain's password; the
 #     password before the @ stays the server's own, which no relay has. The
-#     server takes the chain's last hop at its -carry-listen. Not over
-#     transport=tcp.
-# nodes = ["tsubasa://pw3@relay.example:15300?obfs=tls&via=the-chains-password#Home-via-relay"]
+#     server takes the chain's last hop at its -carry-listen.
+# nodes = ["tsubasa://pw3@relay.example:15300?obfs=tls&via=the-chains-password#main"]
+#     A node with more than one way to it: also= names further addresses of the
+#     same server, or of a host that forwards to it. The session has a path by each.
+# nodes = ["tsubasa://pw1@192.0.2.7:15300?obfs=tls&also=2001:db8::7#main"]
 
-# ── Transport (UDP default; TCP/TLS where UDP does not get through) ─────────
-transport    = "udp"        # udp | tcp | auto | faketcp | faketcp-auto
-                            # auto: try UDP, fall back to TCP stream
-                            # faketcp-auto: start UDP, switch to fake-TCP if UDP stops getting through
-# tcp-sni    = "www.example.com"  # TLS SNI for transport=tcp (wraps the stream in TLS)
-# tcp-insecure = false          # skip cert verification (self-signed fallback server)
+# ── Transport (UDP default; fake-TCP where UDP does not get through) ────────
+transport    = "udp"        # udp | faketcp | faketcp-auto
+                            # faketcp-auto: UDP, and fake-TCP where that delivers more, as a long download shows
+                            # fake-TCP is for Linux, and for Windows with WinDivert's two files beside yamabiko.exe
 
 # The QUIC look (UDP transport), in the obfuscation's place: set [obfs] enabled
-# to false with it. A session opens as a browser's HTTP/3 handshake to
-# look-name, the site the server was given with -look-site. In a share link:
-# look=quic&sni=www.example.org
+# to false with it. A session opens as a browser's HTTP/3 handshake to a
+# site, and whoever probes the server finds that site there. Nothing is set at
+# the server (one older than 312.25 needs -look quic and -look-site). In a share link: look=quic
+# Under transport = "faketcp" it is look = "tls": a browser's TLS handshake.
 # look      = "quic"
-# look-name = "www.example.org"
+# look-name = "www.example.org" # a site of your own, that serves HTTP/3; left out, one is chosen, and changed where the network cuts it off
 
 # ── TUN interface (TUN mode) ─────────────────────────────────────────────────
 tun-addr = "10.9.0.2/24"    # this client's inner address (distinct per client); with route.ipv6 = "tunnel", its IPv6 one after a comma: "10.9.0.2/24,fd09::2/64"
 tun      = "yamabiko0"
-tun-mtu  = 1380
+tun-mtu  = 1380              # the largest packet carried as one; on Linux the adapter's own is wider where TCP goes as streams ([streams])
 mtu      = 1452             # max bytes on the wire
 # max-rate = "30M"          # this line's upload speed, if known: streams sent never go faster
                             # (downloads: the exit's own max-rate)
-# conn-window = "32M"       # how far downloads may run ahead of what is read, all together; one has a quarter
+# conn-window = "32M"       # how far downloads may run ahead of what is read, all together; one up to half
                             # (a quarter of the memory limit where yamabiko is told one, as on a phone)
 # Resolvers handed to the TUN adapter, so names resolve through the tunnel and
 # not at whichever resolver the local network hands out. IPv4 only. Leave it out for these
@@ -61,15 +69,28 @@ mtu      = 1452             # max bytes on the wire
 # the system's DNS stays as it is and yamabiko says so at start.)
 dns      = ["1.1.1.1", "8.8.8.8"]
 
+# ── Or a proxy in place of the adapter ───────────────────────────────────────
+# With socks-listen yamabiko makes no adapter, and needs no administrator rights:
+# it is a SOCKS5 and HTTP-CONNECT proxy that applications are pointed at, and
+# sends all it is given through the tunnel. What is said below of routes, names,
+# lanes, applications and the gateway is the adapter's. tun-addr may be left out,
+# and is then 10.9.0.2: write one if another device on the server has that.
+# Devices at home may use it too: [socks], at the end of this file.
+# socks-listen = "127.0.0.1:1080"
+# mode = "adapter"          # or "proxy": which of the two runs, where the settings of the other are to stay in this file
+
 # ── Wire shaping / resilience ────────────────────────────────────────────────
 window    = "auto"          # the drop window to keep out of; 'auto' self-calibrates
 policy    = "auto"          # auto | padup | split
-calibrate = true
-pmtu      = true
-keepalive = "15s"
-# hop     = "10m"           # leave the session for a new one about this often: fresh source
-                            # ports and a handshake of its own, the new one serving before the
-                            # old is let go. Connections under way go on across it. Off unless set.
+calibrate = true            # find the sizes of packet that the path drops
+pmtu      = true            # and the largest that it carries
+keepalive = "15s"           # at rest something is sent about this often: routers forget a way that is not used.
+                            # Under the QUIC look: every 27 s while something is open and then nothing
+                            # at all, as a browser does (with a server older than 312.25, every 27 s)
+# hop     = "15m"           # go by another connection about this often, when nothing is crossing
+                            # it: fresh source ports and a handshake of its own.
+                            # What is under way goes on across it. "0": never. Unless set, 15m
+                            # with a look, and never without.
 reorder   = true            # resequence the received stream so a packet-reordering path
                             # (common on long international paths) doesn't make the inner TCP
                             # false-retransmit and collapse its window. In-order traffic
@@ -82,29 +103,43 @@ reorder   = true            # resequence the received stream so a packet-reorder
                             # two). One further ahead than this ends the wait at once.
 paths     = 1               # sockets to the server, each a path of the one session with
                             # its own source port. Routers send different source ports
-                            # over different links, which lose differently; each end
-                            # measures every path and sends on those that lose least.
-                            # Try 4 on a lossy long-haul path. UDP transport only.
+                            # over different links, and each end measures every path. TCP as
+                            # streams goes by all that add something (by the best one, with a
+                            # server of 310.34 or older), the rest by those that lose least.
+                            # Try 4 on a lossy long-haul path.
+# let-in   = true           # what begins at the server's side may come in: the other clients of one that runs
+                            # with -client-to-client. Left out, what comes only answers what went out here
+# report   = "1h"           # a scorecard of the path to each server in the log, this often
+# autotune = "30m"          # try both prefixes of [obfs] on the path, keep the one that loses
+                            # less, and again this often
+# verbose  = true           # a fuller log, as with -v
 
 # Local control / metrics (top-level — must come before any [section]).
-control = "unix:yamabiko.sock"  # GUI/CLI API: /status /switch /config /connections /nodes /subscription /logs /quit.
+control = "unix:yamabiko.sock"  # GUI/CLI API: /status /switch /config /names /flows /connections /nodes /subscription /logs
+                                # /mesh /at/NAME/... (another machine's) /v1/update /quit.
                                 # A socket file beside this one: no port, and only this file's owner may use it
-                                # (on Windows, whoever may write in this folder). Or "127.0.0.1:9301", a port.
+                                # (on Windows, whoever may write in this folder). At "127.0.0.1:9301" anybody on
+                                # this machine is told how yamabiko does (/status /names /flows /connections), and
+                                # the rest is had by a socket file all the same, called as this file is.
 # metrics = "127.0.0.1:9302" # Prometheus at /metrics
 
 [fec]                       # forward error correction (set on both ends)
 enabled = true
-gen     = 16
-min     = 1
+# The rest is for a server of 312 or before; a newer one and this end see for themselves what is wanted.
+gen     = 16                # packets to a group
+min     = 0                 # repairs to a group, however little the path loses
 target  = 0.001             # residual-loss budget for what this end receives
 harq    = true              # ask the peer for fresh repairs for what FEC could not rebuild
 
 [cc]                        # EXPERIMENTAL: pace at the path's measured rate (both ends), see tsubasa's docs/how-it-works.md
 enabled = false
 
-[obfs]                      # outer obfuscation — REQUIRED on a public server
+[obfs]                      # outer obfuscation. Have this, or a look (above): without either the packets
+                            # say what they are to whoever watches. Nothing is set at the server (one
+                            # older than 312.25 needs -obfs)
 enabled = true
-prefix  = "tls"             # none | tls   (tls begins each datagram like a TLS record)
+# prefix = "tls"            # none | tls: leave it out. How a datagram begins goes by the wire then; told
+                            # tls, those over UDP begin as a TLS record does, and nothing else there does
 
 # ── Routing ──────────────────────────────────────────────────────────────────
 [route]
@@ -167,64 +202,78 @@ ipv6 = "block"
 #   - POST /switch?exit=NODE&lane=LANE sets a lane to another node without a
 #     restart; the connections under way finish where they are.
 # [lanes]
-# work  = "Backup-UDP"
-# media = "Main-TCP"
+# work  = "backup"
+# media = "main"
 
-# ── Per-app routing (model B) ────────────────────────────────────────────────
 # ── Names (adapter mode) ─────────────────────────────────────────────────────
 # yamabiko reads the DNS questions on its adapter and sends each name the way
 # its rule says; a name no rule names is sorted by a probe through the tunnel
-# that asks what a client on a domestic network would be told. Answers are real: no address
-# is made up.
+# that asks what a client on a domestic network would be told. Answers are real, but for the
+# first second of a name that was not asked for in the last hour (at-once).
 [names]
 enabled  = true
 auto     = true                            # sort names no rule names
-remember = true                            # keep what probes found across restarts, encrypted for this user
+remember = true                            # keep what probes found, and the answers, across restarts, encrypted for this user
 domestic = ["223.5.5.5", "119.29.29.29"]   # asked outside the tunnel, for names that go direct (left out: these for "cn", else your network's own resolvers)
 # domestic = ["https://223.5.5.5/dns-query"]   # an https address is asked over HTTPS (DoH); its host may be a name, as "https://dns.alidns.com/dns-query"
 probe    = ["8.8.8.8", "8.8.4.4"]          # asked through the tunnel; must honour the client-subnet option (an https address here is at an address: "https://8.8.8.8/dns-query")
 subnet   = "101.80.0.0/24"                 # the domestic network a probe asks for, /16 to /24 (left out: a network of route.domestic's country)
 serve-stale = "1h"                         # answers through the tunnel are kept and given again, up to this long past their TTL while renewed; "0s" keeps none
+at-once  = true                            # a name for the tunnel not asked for in the last hour is answered at once, by an address in 198.19.0.0/16 that stands for it until its own is known; needs a server as new as this
 
 # ── Gateway for the devices at home (Linux, adapter mode) ────────────────────
 # A device that takes this machine as its gateway -- a TV, a console, anything
 # that cannot be given a proxy -- is carried as this machine's own traffic is:
 # into the tunnel, or out directly where the routes say so. Its DNS, sent to
 # this machine or to any server, goes to the first of `dns` through the tunnel,
-# where the names desk sorts it. Set the device's gateway (and DNS server) to
-# this machine's address on the LAN, by hand or in the router's DHCP.
+# where the names desk sorts it; but a resolver that this machine has itself, as
+# a router has, goes on answering, and what it asks others goes there. Set the
+# device's gateway (and DNS server) to this machine's address on the LAN, by
+# hand or in the router's DHCP. On the router itself nothing is to be set
+# (deploy/yamabiko-openwrt.md).
+# IPv6 that the router gives out is kept from these devices, and from no others:
+# they would go out by it beside this machine. route.ipv6 = "direct" leaves it.
 # [gateway]
 # enabled = true
-# lan = ["192.168.1.0/24"]   # by default the private networks this machine is on
+# lan = ["192.168.1.0/24"]   # by default the private networks this machine is on; on a router, those behind it
+
+# ── A network of your own machines (adapter mode) ────────────────────────────
+# The panel's Machines page writes this when a machine starts a network or comes
+# into one. dir has this machine's key and what it knows of the others. find has
+# it look for one that has moved in BitTorrent's distributed hash table, where
+# those two alone can read what they leave each other.
+# A machine that takes the others' traffic out is an exit by its name, for `active`
+# and for a lane: "attic.internal", or "home>attic.internal", by way of another. One
+# with no exit at all, for its own machines alone, has nodes = [].
+# [mesh]
+# dir  = "net"    # beside this file
+# find = true
 
 # ── Streams ──────────────────────────────────────────────────────────────────
 # When the exit takes streams (tsubasa-tun -streams), TCP connections end here
 # and the exit opens its own, the long way carried by the stream layer. false
 # keeps them as packets through the tunnel, as before.
-# udp = true sends UDP flows as datagrams on streams instead of packets (DNS
-# stays in the tunnel). It is off by default: datagrams on streams are sent
-# once, while the tunnel's FEC and HARQ recover lost packets -- on an emulated
-# path losing 7.5% each way, 14-18% of echoed datagrams were lost on streams
-# and none in the tunnel.
+# udp = true has the exit open the way to a site for UDP too, as for TCP, and ask
+# for names itself. It is as fast as packets are, and as well protected, with
+# an exit newer than 312.25; with an older one leave it off: HTTP/3 crawls there.
+# It is for an exit that cannot forward UDP: games and calls rarely connect straight so.
 [streams]
 tcp = true
 udp = false
+# http3 = true   # let browsers use HTTP/3, which goes as UDP does. Left out, they are told that no
+                 # site has it, and use TCP, where TCP goes as streams
 
+# ── Routing by application (Windows and Linux, adapter mode) ─────────────────
 [apps]
-enabled   = false           # turn the per-flow router on
+enabled   = false           # turn it on
 smart-dns = "1.1.1.1"       # resolver beyond the tunnel that the 'smart' bucket is steered to
 direct    = ["cs2.exe"]     # bypass the tunnel, out the physical NIC
 smart     = ["chrome.exe"]  # tunnel, and resolve via smart-dns
 proxy     = ["firefox.exe"] # fully tunnelled (also the default for unlisted apps)
 
-# ── System-proxy (SOCKS) mode — NO TUN, no admin ─────────────────────────────
-# When set, yamabiko runs a local SOCKS5 + HTTP-CONNECT proxy (point apps here)
-# instead of a TUN. Mutually exclusive with TUN mode; tun-addr may be omitted
-# (the internal userspace stack defaults to 10.9.0.2/24).
-# socks-listen = "127.0.0.1:1080"
-#
-# To serve other devices at home (a headless box as the household's proxy),
-# listen where they can reach it, e.g. "0.0.0.0:1080". It then serves this
+# ── The proxy, for the devices at home ───────────────────────────────────────
+# To serve other devices (a headless box as the household's proxy), have
+# socks-listen, above, be where they reach it, e.g. "0.0.0.0:1080". It then serves this
 # machine and the private networks it is on (10/8, 172.16/12, 192.168/16,
 # fc00::/7, link-local) -- never addresses beyond them, whatever a client
 # sends, so a port forwarded by mistake does not make it an open proxy.

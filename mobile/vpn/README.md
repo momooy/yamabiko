@@ -1,13 +1,16 @@
 # yamabiko as a VPN on iOS
 
-**State: written, compiled, and run on one phone.** The Go side is tested on
-a desktop (below). The Swift side is compiled and linked, unsigned, by the
-continuous build. On 2026-12-23 the unsigned package, with the entitlements
-below fakesigned in, was installed on a phone with TrollStore and the tunnel
-carried traffic: the exit saw the session, some eleven flows, and about
-49 Mbit/s down over a five-second sample. That is one phone and a short run;
-memory over time, sleep and wake, a change of network and battery are still
-unchecked. It has not run in a simulator, which has no VPN services.
+**State: in use on one phone.** A contributor runs it on iOS 16.4, installed
+with TrollStore. Of 310.34, over a day: it carries traffic and goes on after
+sleep; the extension came to 32 to 35 MB of the 50 it may take; the system put
+8 % of the battery down to it, with much testing that day. Three things were
+wrong, and are put right since: the tunnel could end by itself on a change
+between Wi-Fi and mobile data (most likely for want of memory), it did not
+start while the first of its nodes did not answer, and the application showed
+nothing of it. What is new has not been on a phone yet, and it is all that is seen: the
+application is the desktop's panel now. The Go side is tested on a desktop
+(below); the application is compiled by the continuous build, the only Mac it has
+met, and gone through there in a simulator, which has no VPN.
 
 The trial beside it (`../trial`) runs the proxy inside one application and
 carries that application's own fetches. This is the other thing: the
@@ -19,18 +22,32 @@ tunnel and goes on when the application is not in front.
 - **The core** is yamabiko's own, the code the command runs with an adapter:
   `yamabiko.RunTunnel` (`internal/yamabiko/tunnel.go`) behind package
   `mobile`'s `StartTunnel`, `InputPacket`, `StopTunnel`, `TunnelControl`,
-  `DeriveKeys`, `PrimeKeys` and `SetMemoryLimit`, bound with gomobile.
+  `Settings`, `FirstConfig`, `DeriveKeys`, `PrimeKeys` and `SetMemoryLimit`,
+  bound with gomobile.
   On a phone the adapter is the system's: the core is handed each packet,
-  hands back the packets for the adapter, and says once what address, routes
-  and resolvers the adapter is to have. It changes nothing of the system.
+  hands back the packets for the adapter, and says what address, routes and
+  resolvers the adapter is to have. It changes nothing of the system.
 - **`Tunnel/`** is the packet tunnel extension, a `NEPacketTunnelProvider`:
   it gives the adapter what the core asks for, reads the adapter into the
   core and writes the core's packets to it.
-- **`App/`** is the application, one screen in SwiftUI (English and
-  Chinese): the configuration, the switch, the exit in use and the lanes with
-  a choice for each, the log.
+- **`App/`** is the application, for iPhone and iPad: the panel yamabiko has on
+  a desktop (`gui/`, in Flutter), with its pages, its forms for every setting and
+  its three languages. On a phone the tabs are below; what a phone has not is left
+  out (`gui/lib/phone.dart`). The Swift around it turns the VPN on and off, keeps
+  the configuration, and carries what the panel asks to whom it is for.
+- **`Look/`** goes through the application's pages in a simulator and takes a
+  picture of each. There the tunnel runs in the application itself, on an adapter
+  that nothing comes out of (`App/Simulated.swift`).
 - **`project.yml`** describes the Xcode project for XcodeGen. No project file
   is kept, and no team or signing identity is named anywhere.
+
+The configuration is the application's. It is changed with the VPN on or off, by
+the same code that a desktop's yamabiko changes its own with (`Settings`), and a
+VPN that runs is handed what was saved: servers, rules, lanes, resolvers and the
+networks that go direct are in effect at once, and what is under way goes on. What
+the adapter is made with, its address say, waits for the next start, and the panel
+says so. The system's VPN is given it as well, for a start from the system's
+settings.
 
 ## What the core does differently on a phone
 
@@ -57,64 +74,73 @@ of the system and moves single addresses with routes too. Here:
   the VPN configuration.
 - The control plane listens on no port. The application asks its extension
   through provider messages, which reach nobody else.
+- The tunnel is up three seconds after it is turned on at the latest, also
+  when no exit has answered: the application says so, and another can be chosen
+  there. With several nodes and no `active`, they are tried a second apart and
+  the first to answer is it.
+
+- The phone can be one of its owner's machines (*A network of one's own machines* in
+  `docs/how-it-works.md`): the code on another machine is scanned with the camera, which
+  opens the application (`tsubasa-join:`, `tsubasa-share:`), or its line is pasted. What
+  the phone has of the network is kept in the extension's directory. A configuration then
+  needs no exit (`exits = []`), and one is made where there is none: the adapter
+  is given the other machines' addresses and the questions for their names, everything
+  else stays with the system, and the extension gives it the rest when an exit is chosen,
+  and takes that back when none is. No phone has run this yet.
 
 Lanes, streams, the names desk with its rules and probes, nodes and exits,
-moves without a restart: as with the command. Not here: rules by application
-(`[apps]`), the gateway, the proxy for other devices, the transports under
-TCP headers, and what `control` and `metrics` listen on.
+moves without a restart, the list of connections: as with the command. Not here:
+rules by application (`[apps]`), the gateway, the proxy for other devices, the
+transports under TCP headers (a server whose link says one is spoken with over
+UDP, which it takes beside), and what `control` and `metrics` listen on.
 
 ## What has been checked, and what has not
 
 On a desktop, with no phone and no Mac:
 
-    go test ./internal/yamabiko -run 'RunTunnel|SingleAddresses|ProbesAreAsked|PrimedKeys'
-    go test ./mobile -run TunnelStartUseStop
+- the core over an adapter that is played, against an exit: a page through the
+  tunnel, a page of a direct network sent out from the core, a blocked name
+  answered at once, IPv6 refused, and carried (`route.ipv6 = "tunnel"`), a probe
+  asked from inside the tunnel, the control plane asked without a port; and a
+  configuration that is changed and handed on while it runs, with a connection
+  open all the while;
+- the calls that the extension makes, in its order. That it gives the adapter
+  its IPv6 address is compiled, and has not run;
+- the panel in an application that is made up: the first start, the VPN turned
+  on and off from either side, what is saved with it off, and every page and
+  dialog on five screens in three languages, with nothing over an edge.
 
-The first runs the core over an adapter a test plays, against an exit in the
-test: a page through the tunnel, a page of a direct network sent out from
-the core, a blocked name answered at once, IPv6 refused, a probe asked from
-inside the tunnel with its answer back at the desk, the control plane asked
-without a port. `-run RunTunnelCarriesIPv6` is the same with IPv6 carried
-(`route.ipv6 = "tunnel"`): the adapter told its IPv6 address, a page over
-IPv6. The extension's part of that, giving the adapter the address, is in
-the Swift, which the continuous build compiled and linked with 300.04; like
-the rest of it, it has not run. The second makes the calls the extension makes, in its
-order. `GOOS=ios go build ./mobile ./internal/yamabiko` passes, and the
-Swift is written against the header gobind generates from package `mobile`.
+`GOOS=ios go build ./mobile ./internal/yamabiko` passes, and the Swift is
+written against the header gobind generates from package `mobile`.
 
-The continuous build (the `mac` workflow) compiles the application and the
-extension for a phone without signing them, and keeps the result as
-`yamabiko-vpn-unsigned.ipa`. That shows the Swift compiles and links against
-the framework, and nothing more.
+The continuous build (the `mac` workflow) goes through the application in a
+simulator (`Look/`), against an exit on the same Mac, and keeps the pictures. It
+compiles the application and the extension for a phone without signing them, and
+keeps the result as `yamabiko-vpn-unsigned.ipa`. The VPN and the extension have
+run in neither.
 
 Not checked by anyone:
 
-- on a device beyond the short run above: the excluded routes being taken,
-  memory under the system's allowance over time, sleep and wake, a change of
-  network, battery;
-- memory above all. Developers report that the system stops a packet tunnel
-  extension at about 50 MB. The Go runtime is told to keep within 36 MB
-  (`Shared.memoryLimitMB`), a guess. The stream layer lets a peer send up to
-  8 MB ahead on a stream and 32 MB on a connection before the application
-  has read it, and there is no setting for less yet: a download an
-  application is slow to read can take the extension past its allowance.
+- on a device, what has changed since 310.34; and the excluded routes being
+  taken;
+- memory above all. The system ends an extension the moment it passes 50 MB, and
+  leaves no report of it: the VPN has turned itself off. The core is told to
+  keep within what the system says is left as it starts, less 4 MB, and what the
+  exit may send ahead of what the applications have read is held to a quarter of
+  that (`conn-window` sets it). Played on Linux, with two hundred connections, a
+  download, and all of them opened again on another network, the core came to
+  58 MB with 310.34 and comes to 38.
 
 ## Building
 
-It needs macOS with Xcode, XcodeGen, Go, and membership of the Apple
+It needs macOS with Xcode, XcodeGen, Go, Flutter, and membership of the Apple
 Developer Program: the Network Extensions capability is not given to a free
 Apple ID, so a build signed with one does not install.
 
-    # the Go core, at the root of the repository
-    go install golang.org/x/mobile/cmd/gomobile@latest
-    go install golang.org/x/mobile/cmd/gobind@latest
-    go get golang.org/x/mobile/bind@latest
-    gomobile init
-    gomobile bind -target=ios -iosversion=15.0 -o Yamabiko.xcframework ./mobile
-    git checkout -- go.mod go.sum
-
+    sh mobile/bind.sh     # the Go core, Yamabiko.xcframework at the root of the repository
     mkdir -p mobile/vpn/Frameworks
     cp -R Yamabiko.xcframework mobile/vpn/Frameworks/
+    sh mobile/vpn/panel.sh     # the panel, beside it; "panel.sh debug" for a simulator
     cd mobile/vpn
     xcodegen generate
     open YamabikoVPN.xcodeproj
@@ -127,35 +153,35 @@ targets carry the Network Extensions entitlement with
 To compile without signing, as the continuous build does:
 
     xcodebuild -project YamabikoVPN.xcodeproj -scheme YamabikoVPN \
-      -configuration Release -sdk iphoneos CODE_SIGNING_ALLOWED=NO build
+      -configuration Release -sdk iphoneos -derivedDataPath build CODE_SIGNING_ALLOWED=NO build
+    sh pack.sh build/Build/Products/Release-iphoneos/YamabikoVPN.app yamabiko-vpn-unsigned.ipa
 
 The unsigned package from that build is on the release page
 (`yamabiko-vpn-unsigned.ipa`). It is for the holder of a membership to
 sign: with identifiers of their own on the application and its extension,
 and a profile for each that carries the Network Extensions entitlement.
-Unsigned, a phone does not install it.
 
-One thing that build must not leave out: with signing off, neither binary
-carries the entitlements its target declares, so the package as first
-published installed under TrollStore -- which keeps whatever entitlements a
-binary carries -- and the system then refused to make the VPN. The
-continuous build therefore fakesigns the declared entitlements in with ldid
-before packing:
+[TrollStore](https://github.com/opa334/TrollStore), on the versions of iOS it
+supports (of those yamabiko runs on: 16.0 to 16.6.1, 16.7 RC and 17.0),
+installs the package as it is, from 310.34 on. It keeps the entitlements a
+binary carries, and one built with signing off carries none; `pack.sh` puts
+them in. The package of 310.34 lacked the two that say which application it is
+(`application-identifier` and `com.apple.developer.team-identifier`): the
+tunnel ran, and the application was let ask it nothing.
 
-    ldid -SApp/App.entitlements Payload/YamabikoVPN.app/YamabikoVPN
-    ldid -STunnel/Tunnel.entitlements \
-      Payload/YamabikoVPN.app/PlugIns/YamabikoTunnel.appex/YamabikoTunnel
-
-Signing the package with a developer identity afterwards signs over them,
-as before.
+Any other phone does not install it unsigned. A developer identity's
+signature replaces these.
 
 ## The configuration
 
-yamabiko's own TOML for the adapter mode, pasted into the application:
+The application makes it of a server's link, a subscription's address or an
+invitation, pasted or opened (`tsubasa://…` is an address of the application's), and
+has a form for each setting. It is yamabiko's own TOML for the adapter mode, which
+can be edited as it is written too:
 
     nodes  = ["tsubasa://PASSWORD@192.0.2.1:15300?obfs=tls#first", "tsubasa://PASSWORD@192.0.2.2:15300?obfs=tls#second"]
     active = "first"
-    tun-addr = "10.9.0.2/24"
+    tun-addr = "10.9.0.3/24"
 
     [fec]
     enabled = true
@@ -166,6 +192,12 @@ yamabiko's own TOML for the adapter mode, pasted into the application:
     [route]
     rules = ["suffix,example.org,work"]
 
-`tun-addr` is the address the system's adapter is given. The configuration,
-password and all, is kept in the application's own files and in the VPN
-configuration the system keeps for it.
+A server that has an IPv4 and an IPv6 address is best written as one node with
+both (`…@192.0.2.1:15300?obfs=tls&also=2001:db8::1#home`): a session goes by
+each, and on a network where one of them does not get through it goes on by the
+other.
+
+`tun-addr` is the address the system's adapter is given: another than your other
+devices have, or DNS fails on one of them. The configuration, password and all, is
+kept in the application's own files and in the VPN configuration the system keeps
+for it.

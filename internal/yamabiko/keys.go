@@ -16,7 +16,8 @@ import (
 // them to the part that runs the tunnel (PrimeKeys), which then derives none.
 
 // DeriveKeys derives the key of every password a configuration names -- its
-// own and each node's -- and returns them by password.
+// own, each node's and that of the relays before it -- and returns them by
+// password.
 func DeriveKeys(config []byte) (map[string][]byte, error) {
 	doc, err := conf.Parse(config)
 	if err != nil {
@@ -35,6 +36,7 @@ func DeriveKeys(config []byte) (map[string][]byte, error) {
 	add(configPassword(doc))
 	for _, n := range nodes {
 		add(n.Password)
+		add(n.Via)
 	}
 	return out, nil
 }

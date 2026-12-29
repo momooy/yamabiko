@@ -19,7 +19,6 @@ import (
 	"github.com/AFK-in-RL/tsubasa/netcfg"
 	"github.com/AFK-in-RL/yamabiko/internal/countries"
 	"github.com/AFK-in-RL/yamabiko/internal/names"
-	"github.com/AFK-in-RL/yamabiko/internal/netstack"
 )
 
 // The names desk: DNS questions read on the adapter, and each name sent the way
@@ -60,6 +59,9 @@ type namesConfig struct {
 	// ServeStale keeps answers that come through the tunnel and gives them
 	// again, for this long past their TTL while they are renewed; 0 keeps none.
 	ServeStale time.Duration
+	// AtOnce answers a name that was not asked for lately at once, by an address
+	// that stands for it until its own is known (names/stand.go).
+	AtOnce bool
 	// SystemDomestic: Domestic is to be the machine's own resolvers, read
 	// when the run starts.
 	SystemDomestic bool
@@ -155,7 +157,7 @@ func resolverAddrs(lists ...[]names.Server) []netip.Addr {
 }
 
 func parseNamesConfig(d *conf.Doc) (namesConfig, error) {
-	c := namesConfig{Enabled: d.Bool("names.enabled", true), Auto: d.Bool("names.auto", true), Remember: d.Bool("names.remember", true)}
+	c := namesConfig{Enabled: d.Bool("names.enabled", true), Auto: d.Bool("names.auto", true), Remember: d.Bool("names.remember", true), AtOnce: d.Bool("names.at-once", true)}
 	home, err := domesticOf(d)
 	if err != nil {
 		return c, err
@@ -229,47 +231,50 @@ func nameRules(d *conf.Doc, cfgPath string) (*names.Rules, error) {
 		return nil, err
 	}
 	r := names.NewRules(laneNames(lanes)...)
-	dir := "."
-	if cfgPath != "" {
-		dir = filepath.Dir(cfgPath)
-	}
 	for _, line := range lines {
-		if err := r.Add(line, dir); err != nil {
+		if err := r.Add(line, listsDir(cfgPath)); err != nil {
 			return nil, err
 		}
 	}
 	return r, nil
 }
 
+// listsDir is where the lists its rules name are found: beside the config.
+func listsDir(cfgPath string) string {
+	if cfgPath == "" {
+		return "."
+	}
+	return filepath.Dir(cfgPath)
+}
+
 // deskParts is what main hands the desk.
 type deskParts struct {
 	cfg       namesConfig
 	rules     *names.Rules
-	direct    []string     // the prefixes the split routes send outside the tunnel
-	skip      []netip.Addr // addresses never to route: servers and resolvers
+	direct    []string              // the prefixes the split routes send outside the tunnel
+	skip      []netip.Addr          // addresses never to route: resolvers, and servers
+	server    func(netip.Addr) bool // of the servers that come to be known; nil: none do
 	refuse6   bool
 	carry6    bool
 	physIndex int
 	physName  string
+	out       func() (iface, gateway string) // the way out of the machine now (netcfg.Routes.Out); nil: not known
 	write     func([]byte) error
+	byName    func(from netip.Addr, lane string, resolver netip.Addr) bool // names.Options.ByName; nil: nothing is answered at once
+	ask       func(pkt []byte)
 	hosts     names.HostRouter
 	logf      func(string, ...any)
-	// Where the two resolvers' sockets are opened, when not as below: a run
-	// whose adapter is the system's opens the probes' inside the tunnel itself.
+	// Where the two resolvers' sockets are opened: domestic ones outside the
+	// tunnel whatever the routes say; probes, if nil, as the system routes them
+	// (a run whose adapter is the system's opens them inside it itself).
 	domesticDial, probeDial func(ctx context.Context, network, address string) (net.Conn, error)
 }
 
 // domesticUpstream is the resolvers for names that go direct.
 func domesticUpstream(p deskParts) *names.Upstream {
-	up := &names.Upstream{Servers: p.cfg.Domestic, Stagger: 300 * time.Millisecond}
-	if p.physIndex > 0 {
-		// Bound to the physical interface: the question stays outside the
-		// tunnel whatever the routes say.
-		dialer := netstack.NewBoundDialer(p.physIndex, p.physName)
-		up.Dial = dialer.DialContext
-	}
-	if p.domesticDial != nil {
-		up.Dial = p.domesticDial
+	up := &names.Upstream{Servers: p.cfg.Domestic, Stagger: 300 * time.Millisecond, Dial: p.domesticDial}
+	if p.cfg.SystemDomestic && p.out != nil {
+		up.Current = domesticNow(p.cfg.Domestic, p.out)
 	}
 	for _, r := range p.cfg.Domestic {
 		if r.URL != "" && !r.Addr.IsValid() {
@@ -285,9 +290,17 @@ func domesticUpstream(p deskParts) *names.Upstream {
 
 // newDesk builds the desk and the two resolvers it asks.
 func newDesk(p deskParts) (*names.Desk, error) {
-	set, err := names.NewSet(p.direct)
+	opt, err := deskOptions(p)
 	if err != nil {
 		return nil, err
+	}
+	return names.New(opt), nil
+}
+
+func deskOptions(p deskParts) (names.Options, error) {
+	set, err := names.NewSet(p.direct)
+	if err != nil {
+		return names.Options{}, err
 	}
 	skip := make(map[netip.Addr]bool, len(p.skip))
 	for _, a := range p.skip {
@@ -300,41 +313,53 @@ func newDesk(p deskParts) (*names.Desk, error) {
 	if p.probeDial != nil {
 		probe.Dial = p.probeDial
 	}
-	return names.New(names.Options{
+	if !p.cfg.AtOnce {
+		p.byName = nil
+	}
+	return names.Options{
 		Rules:      p.rules,
 		Direct:     set,
-		Skip:       func(a netip.Addr) bool { return skip[a] },
+		Skip:       func(a netip.Addr) bool { return skip[a] || p.server != nil && p.server(a) },
 		Auto:       p.cfg.Auto,
 		Refuse6:    p.refuse6,
 		Carry6:     p.carry6,
 		Domestic:   domestic,
 		Tunnel:     probe,
 		Subnet:     p.cfg.Subnet,
+		Findings:   cacheFingerprint(p.cfg, p.direct),
 		Own:        func(port uint16) bool { return probe.Owns(port) || domestic.Owns(port) },
 		Routes:     p.hosts,
+		Hosts:      insideNamed,
+		HostsAt:    func(a netip.Addr) bool { return insideAsked(a) && !skip[a] }, // a resolver may be there as well
 		ServeStale: p.cfg.ServeStale,
+		ByName:     p.byName,
+		Ask:        p.ask,
 		ToApp:      p.write,
 		Logf:       p.logf,
-	}), nil
+	}, nil
 }
 
 // runDesk runs the desk until ctx ends, then takes out its routes; the
 // returned func waits for that. With a cache, what the desk's probes find is
-// kept every ten minutes when there is something new, and when it stops.
+// kept ten minutes after there is something new, and when it stops.
 func runDesk(ctx context.Context, desk *names.Desk, hosts *netcfg.HostRoutes, cache *namesCache) (wait func()) {
 	done := make(chan struct{})
 	if cache != nil {
 		go func() {
-			t := time.NewTicker(10 * time.Minute)
-			defer t.Stop()
-			for {
+			for more := desk.Learned.Next(); ; {
 				select {
 				case <-ctx.Done():
 					return
-				case <-t.C:
-					if err := cache.save(desk, false); err != nil {
-						log.Printf("yamabiko: names: what the probes found could not be kept: %v", err)
-					}
+				case <-more:
+				}
+				select {
+				case <-ctx.Done():
+					return
+				case <-time.After(10 * time.Minute):
+				}
+				more = desk.Learned.Next()
+				if err := cache.save(desk, false); err != nil {
+					log.Printf("yamabiko: names: what the probes found could not be kept: %v", err)
 				}
 			}
 		}()
@@ -354,11 +379,12 @@ func runDesk(ctx context.Context, desk *names.Desk, hosts *netcfg.HostRoutes, ca
 	return func() { <-done }
 }
 
-// openNamesCache gives the desk what an earlier run's probes found, and
+// openNamesCache gives the desk what an earlier run's kept, its answers only
+// where they were asked from the same exits, and
 // returns the cache to keep this run's in. With names.remember off it keeps
 // nothing, and removes what an earlier run kept: turned off, nothing of the
 // sites visited is left on disk.
-func openNamesCache(desk *names.Desk, nc namesConfig, direct []string, data, key string) *namesCache {
+func openNamesCache(desk *names.Desk, nc namesConfig, direct []string, exits, data, key string) *namesCache {
 	if !nc.Remember {
 		for _, p := range []string{data, key} {
 			if err := os.Remove(p); err == nil {
@@ -368,12 +394,13 @@ func openNamesCache(desk *names.Desk, nc namesConfig, direct []string, data, key
 		return nil
 	}
 	c := &namesCache{data: data, keyPath: key, fingerprint: cacheFingerprint(nc, direct)}
+	c.from(func() string { return exits })
 	n, err := c.load(desk)
 	switch {
 	case err != nil:
-		log.Printf("yamabiko: names: what an earlier run's probes found is not used (%v); starting afresh", err)
+		log.Printf("yamabiko: names: what an earlier run kept is not used (%v); starting afresh", err)
 	case n > 0:
-		log.Printf("yamabiko: names: %d names and sites sorted by an earlier run's probes, kept encrypted in %s", n, data)
+		log.Printf("yamabiko: names: %d names, sites and answers of an earlier run, kept encrypted in %s", n, data)
 	}
 	return c
 }

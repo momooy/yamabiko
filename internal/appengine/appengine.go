@@ -15,7 +15,6 @@ package appengine
 import (
 	"net/netip"
 	"sync/atomic"
-	"time"
 
 	"github.com/AFK-in-RL/yamabiko/internal/approute"
 )
@@ -82,12 +81,8 @@ func (e *Engine) RouteInbound(pkt []byte) bool {
 	return true
 }
 
-// Maintain expires idle DNS state; call it periodically.
-func (e *Engine) Maintain(maxIdle time.Duration) {
-	if e.dns != nil {
-		e.dns.Cleanup(maxIdle)
-	}
-}
+// Has says whether a rule about addresses has addr.
+func (e *Engine) Has(addr netip.Addr) bool { return e.router.Has(addr) }
 
 // Snapshot returns current counters for the control plane.
 func (e *Engine) Snapshot() Stats {

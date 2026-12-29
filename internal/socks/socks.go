@@ -35,6 +35,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/AFK-in-RL/tsubasa/ferry"
 )
 
 const (
@@ -330,8 +332,21 @@ func (s *Server) Run(ctx context.Context) error {
 	}
 }
 
+type clientKey struct{}
+
+// Client is the end of the connection a Dialer is asked for on the client's
+// side: the proxied application's own socket, or, for UDP, the one it asked
+// for the association with.
+func Client(ctx context.Context) netip.AddrPort {
+	a, _ := ctx.Value(clientKey{}).(netip.AddrPort)
+	return a
+}
+
 func (s *Server) handle(ctx context.Context, c net.Conn, ip netip.Addr, keyed bool) {
 	defer c.Close()
+	if a, ok := c.RemoteAddr().(*net.TCPAddr); ok {
+		ctx = context.WithValue(ctx, clientKey{}, netip.AddrPortFrom(ip, uint16(a.Port)))
+	}
 	stopCancel := context.AfterFunc(ctx, func() { _ = c.Close() })
 	defer stopCancel()
 	if err := c.SetDeadline(time.Now().Add(handshakeTimeout)); err != nil {
@@ -435,7 +450,7 @@ func (s *Server) handleSocks5(ctx context.Context, c net.Conn, br *bufio.Reader,
 	if err := c.SetDeadline(time.Time{}); err != nil {
 		return
 	}
-	splice(clientRW{br, c}, remote)
+	ferry.Join(clientRW{br, c}, remote)
 }
 
 // readSocksAddr reads the address part for the given atyp.
@@ -573,7 +588,7 @@ func (s *Server) handleHTTP(ctx context.Context, c net.Conn, br *bufio.Reader, i
 	if err := c.SetDeadline(time.Time{}); err != nil {
 		return
 	}
-	splice(clientRW{br, c}, remote)
+	ferry.Join(clientRW{br, c}, remote)
 }
 
 // basicKey reads a Proxy-Authorization value of the Basic scheme and gives
@@ -629,7 +644,9 @@ func (s *Server) dial(ctx context.Context, target string) (net.Conn, error) {
 }
 
 // clientRW reads from a bufio.Reader (so bytes buffered during the handshake are
-// not lost) and writes to the underlying conn.
+// not lost) and writes to the underlying conn. It has no Cut: a system does not send
+// a reset behind what was written before, and Windows throws away for one what has not
+// been read. Where the far end breaks off, the client has all that came of it, and an end.
 type clientRW struct {
 	r *bufio.Reader
 	c net.Conn
@@ -638,27 +655,4 @@ type clientRW struct {
 func (rw clientRW) Read(p []byte) (int, error)  { return rw.r.Read(p) }
 func (rw clientRW) Write(p []byte) (int, error) { return rw.c.Write(p) }
 func (rw clientRW) Close() error                { return rw.c.Close() }
-
-// splice copies bytes in both directions until either side ends.
-func splice(a io.ReadWriteCloser, b net.Conn) {
-	done := make(chan struct{}, 2)
-	cp := func(dst io.Writer, src io.Reader, closeDst func()) {
-		if _, err := io.Copy(dst, src); err != nil {
-			_ = a.Close()
-			_ = b.Close()
-		} else {
-			closeDst()
-		}
-		done <- struct{}{}
-	}
-	go cp(b, a, func() {
-		if cw, ok := b.(interface{ CloseWrite() error }); ok {
-			_ = cw.CloseWrite()
-		} else {
-			_ = b.Close()
-		}
-	})
-	go cp(a, b, func() { _ = a.Close() })
-	<-done
-	<-done
-}
+func (rw clientRW) WaitRead() bool              { return rw.r.Buffered() > 0 || ferry.Wait(rw.c) }

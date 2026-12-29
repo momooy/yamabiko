@@ -18,8 +18,8 @@ import (
 	"strings"
 
 	"github.com/AFK-in-RL/tsubasa/conf"
+	"github.com/AFK-in-RL/tsubasa/procmatch"
 	"github.com/AFK-in-RL/yamabiko/internal/approute"
-	"github.com/AFK-in-RL/yamabiko/internal/procmatch"
 )
 
 func main() {

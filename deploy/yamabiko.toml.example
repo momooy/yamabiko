@@ -12,46 +12,47 @@ active = "main"
 # Or, for a single exit, just:
 # server = "landing.example:15300"
 
-tun-addr = "10.9.0.2/24"   # this client's tunnel IP
+tun-addr = "10.9.0.2/24"   # this client's tunnel IP: another on each of your devices
 tun      = "yamabiko0"
 tun-mtu  = 1380
 mtu      = 1452
+# socks-listen = "127.0.0.1:1080"  # a SOCKS5 and HTTP proxy in place of the adapter: no administrator rights
+# mode = "adapter"          # or "proxy": which of the two, where what is set for the other is to stay in the file
 # max-rate = "30M"          # this line's upload speed, if known: streams sent never go faster
                             # (downloads: the exit's own max-rate)
-# conn-window = "32M"       # how far downloads may run ahead of what is read, all together; one has a quarter
+# conn-window = "32M"       # how far downloads may run ahead of what is read, all together; one up to half
 # dns = ["1.1.1.1", "8.8.8.8"]  # resolvers given to the TUN (these are the default); [] = leave system DNS alone
-transport = "udp"           # udp | tcp | auto | faketcp | faketcp-auto
-                            # auto: UDP, then TCP stream fallback
+transport = "udp"           # udp | faketcp | faketcp-auto
                             # faketcp-auto: UDP, and fake-TCP where it delivers more
                             # fake-TCP needs root on Linux, or an administrator and WinDivert on Windows
 # look      = "quic"        # in the obfuscation's place (set [obfs] enabled = false): open as a
-# look-name = "www.example.org"  # browser's HTTP/3 handshake to this site, the server's -look-site
+# look-name = "www.example.org"  # browser's HTTP/3 handshake to this site; nothing is set at the server
 
-# paths = 4                 # sockets to the server, each a path with its own source port; the
-                            # paths that lose least carry the traffic (UDP transport)
+# paths = 4                 # sockets to the server, each a path with its own source port: TCP as
+                            # streams goes by all that add something, the rest by those that lose least
 
 calibrate = true            # discover + dodge the path's drop window
 pmtu      = true
 keepalive = "15s"
-# report   = "1h"           # print a path scorecard each interval
-# autotune = "30m"          # try both obfs prefixes, keep the better by scorecard (needs obfs)
+# report   = "1h"           # a scorecard of the path to each server, in the log each interval
+# autotune = "30m"          # try both obfs prefixes, keep the one that loses less (needs obfs)
 # metrics  = "127.0.0.1:9300" # serve metrics: JSON at /, Prometheus at /metrics, /healthz
-# control  = "unix:yamabiko.sock" # control plane, a socket file beside this one (or "127.0.0.1:9301"): GET /status, POST /switch?exit=NAME (seamless), /logs, POST /quit
+# control  = "unix:yamabiko.sock" # control plane, a socket file beside this one (at an address, "127.0.0.1:9301", it only tells): GET /status, POST /switch?exit=NAME (seamless), /logs, POST /quit
+                            # GET /status?since=S, S being the last answer's "since", answers once there is another
 
 [fec]
 enabled = true              # recover loss without retransmits (enable on the server too)
+# The rest is for a server of 312 or before; a newer one sees for itself what is wanted.
 gen = 16
-min = 1
+min = 0                     # repairs to a group, however little the path loses
 target = 0.001              # residual-loss budget for what this end receives
 harq = true                 # retransmitted repairs for what FEC could not rebuild (both ends)
 
 [cc]
 enabled = false             # EXPERIMENTAL: pace at the path's measured rate (see tsubasa's docs/how-it-works.md). Server too.
-compete = false
 
 [obfs]
-enabled = true              # leave no fixed bytes on the wire (enable on the server too)
-prefix  = "tls"             # none | tls — need NOT match the server; autotune can adapt it
+enabled = true              # leave no fixed bytes on the wire (a server older than 312.25 needs -obfs too)
 
 [route]
 domestic = "cn"             # the country that is home, by its code: its networks stay on the direct path; "none" for no country
@@ -59,3 +60,8 @@ direct = []                 # extra CIDRs to keep direct, e.g. ["192.0.2.0/24"]
 ipv6 = "block"              # block: refuse IPv6 while the tunnel is up | direct: let it bypass | tunnel: carry it (tun-addr then has an IPv6 address after a comma, in the exit's IPv6 network)
 # Everything not kept direct goes through the tunnel. Existing on-link routes
 # (your LAN, the tun subnet) stay direct automatically.
+
+# One of a network of your own machines (yamabiko.example.toml says more): the
+# directory that has this machine's part of it, beside this file.
+# [mesh]
+# dir = "net"

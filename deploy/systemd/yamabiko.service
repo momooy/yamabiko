@@ -1,5 +1,5 @@
 # yamabiko — tsubasa TUN split-tunnel client. Linux; needs CAP_NET_ADMIN +
-# /dev/net/tun. Config: /etc/tsubasa/yamabiko.toml (PSK there or in yamabiko.env).
+# /dev/net/tun. It goes to /etc/systemd/system. Config: /etc/tsubasa/yamabiko.toml (PSK there or in yamabiko.env).
 [Unit]
 Description=yamabiko (tsubasa TUN split-tunnel client)
 Documentation=https://github.com/AFK-in-RL/tsubasa
@@ -18,9 +18,12 @@ KillSignal=SIGTERM
 TimeoutStopSec=20s
 LimitNOFILE=1048576
 
-# Installs ~8800 direct routes + the tunnel default; needs route + TUN management.
-AmbientCapabilities=CAP_NET_ADMIN CAP_NET_RAW
-CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW
+# The adapter, its routes and the resolvers; and, for [apps], which program a
+# connection is of: CAP_SYS_PTRACE and CAP_DAC_READ_SEARCH read the open files of
+# other users' processes. Without [apps] those two may go. CAP_CHOWN gives the socket file
+# (control) to who may write the configuration, where that is not root alone.
+AmbientCapabilities=CAP_NET_ADMIN CAP_NET_RAW CAP_SYS_PTRACE CAP_DAC_READ_SEARCH
+CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW CAP_SYS_PTRACE CAP_DAC_READ_SEARCH CAP_CHOWN
 DeviceAllow=/dev/net/tun rw
 NoNewPrivileges=yes
 ProtectHome=yes

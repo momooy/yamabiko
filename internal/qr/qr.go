@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 
 // Package qr draws QR codes (ISO/IEC 18004) of short texts -- the links a
-// device's proxy app imports -- as a PNG or as text for a terminal. Byte mode,
-// error correction level M (15% of the code may be lost), versions 1 to 10:
-// up to 213 bytes.
+// device's proxy app imports, an invitation -- as a PNG or as text for a terminal.
+// Byte mode, error correction level M (15% of the code may be lost), versions 1 to
+// 13: up to 331 bytes.
 package qr
 
 import (
@@ -21,21 +21,19 @@ type Code struct {
 	modules [][]bool
 }
 
-// Dark says whether the module at row y, column x is dark.
-func (c *Code) Dark(x, y int) bool { return c.modules[y][x] }
-
-// ErrTooLong is returned for a text longer than a version 10 code holds.
-var ErrTooLong = errors.New("qr: text too long (213 bytes at most)")
+// ErrTooLong is returned for a text longer than a version 13 code holds.
+var ErrTooLong = errors.New("qr: text too long (331 bytes at most)")
 
 // blocks is level M's error correction for a version: EC codewords per
 // block, and the blocks of the two groups with their data codewords.
 type blocks struct{ ec, n1, d1, n2, d2 int }
 
-var levelM = [11]blocks{
+var levelM = [14]blocks{
 	1: {10, 1, 16, 0, 0}, 2: {16, 1, 28, 0, 0}, 3: {26, 1, 44, 0, 0},
 	4: {18, 2, 32, 0, 0}, 5: {24, 2, 43, 0, 0}, 6: {16, 4, 27, 0, 0},
 	7: {18, 4, 31, 0, 0}, 8: {22, 2, 38, 2, 39}, 9: {22, 3, 36, 2, 37},
-	10: {26, 4, 43, 1, 44},
+	10: {26, 4, 43, 1, 44}, 11: {30, 1, 50, 4, 51}, 12: {22, 6, 36, 2, 37},
+	13: {22, 8, 37, 1, 38},
 }
 
 func (b blocks) data() int { return b.n1*b.d1 + b.n2*b.d2 }
@@ -43,7 +41,7 @@ func (b blocks) data() int { return b.n1*b.d1 + b.n2*b.d2 }
 // Encode draws text.
 func Encode(text []byte) (*Code, error) {
 	ver := 0
-	for v := 1; v <= 10; v++ {
+	for v := 1; v < len(levelM); v++ {
 		countBits := 8
 		if v >= 10 {
 			countBits = 16

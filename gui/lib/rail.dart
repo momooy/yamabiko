@@ -8,7 +8,9 @@ import 'dart:math' as math;
 
 import 'package:material_ui/material_ui.dart';
 
+import 'editing.dart';
 import 'l10n.dart';
+import 'machines.dart';
 import 'theme.dart';
 
 /// How something is running. The marks are the ones a railway's notice board
@@ -95,15 +97,72 @@ class BarHeading extends StatelessWidget {
                   color: context.lineColor,
                   borderRadius: BorderRadius.circular(2))),
           const SizedBox(width: 9),
-          Text(text,
-              style: TextStyle(
-                  fontSize: 15,
-                  fontWeight: FontWeight.w700,
-                  color: context.ink)),
-          const Spacer(),
+          Expanded(
+              child: Text(text,
+                  style: TextStyle(
+                      fontSize: 15,
+                      fontWeight: FontWeight.w700,
+                      color: context.ink))),
           if (trailing != null) trailing!,
         ]),
       );
+}
+
+/// The heading of a page with something to find in it: the field is beside the
+/// words, or under them where the window is narrow.
+class FindHeading extends StatelessWidget {
+  final String text, hint;
+  final Widget said;
+  final Key field;
+  final TextEditingController find;
+  final FocusNode focus;
+  final VoidCallback changed;
+  final List<Widget> more;
+  const FindHeading(this.text,
+      {super.key,
+      required this.said,
+      required this.field,
+      required this.find,
+      required this.focus,
+      required this.hint,
+      required this.changed,
+      this.more = const []});
+
+  @override
+  Widget build(BuildContext context) {
+    final field = SizedBox(
+      height: 34,
+      child: Field(
+        key: this.field,
+        controller: find,
+        focusNode: focus,
+        onChanged: (_) => changed(),
+        style: const TextStyle(fontSize: 13),
+        decoration: InputDecoration(
+            isDense: true,
+            prefixIcon: const Icon(Icons.search, size: 16),
+            prefixIconConstraints:
+                const BoxConstraints(minWidth: 32, minHeight: 0),
+            hintText: hint,
+            contentPadding:
+                const EdgeInsets.symmetric(horizontal: 8, vertical: 8)),
+      ),
+    );
+    if (!context.narrow) {
+      return BarHeading(text,
+          trailing: Row(mainAxisSize: MainAxisSize.min, children: [
+            said,
+            const SizedBox(width: 14),
+            SizedBox(width: 220, child: field),
+            ...more,
+          ]));
+    }
+    return Column(children: [
+      BarHeading(text, trailing: said),
+      Row(children: [Expanded(child: field), ...more]),
+      const SizedBox(height: 10),
+    ]);
+  }
 }
 
 /// The tinted, round-cornered ground a group of boards sits on.
@@ -132,11 +191,65 @@ class Ground extends StatelessWidget {
   return (exit.substring(0, at), exit.substring(at + 1));
 }
 
+/// An exit's name, as it is shown: a machine's with what its name ends in small.
+class ExitName extends StatelessWidget {
+  final String exit;
+  final TextStyle style;
+  const ExitName(this.exit, {super.key, required this.style});
+
+  @override
+  Widget build(BuildContext context) {
+    final inside = insideExit(exit);
+    return Text.rich(
+        TextSpan(text: inside?.$1 ?? exitParts(exit).$1, children: [
+          if (inside != null)
+            TextSpan(
+                text: insideSuffix,
+                style: TextStyle(
+                    fontSize: (style.fontSize ?? 14) * 0.72,
+                    fontWeight: FontWeight.w400,
+                    color:
+                        (style.color ?? context.ink).withValues(alpha: 0.62))),
+        ]),
+        maxLines: 1,
+        overflow: TextOverflow.ellipsis,
+        style: style);
+  }
+}
+
+/// How the exit in use is reached, and the way to have it otherwise.
+class _RouteButton extends StatelessWidget {
+  final String says;
+  final VoidCallback onTap;
+  const _RouteButton(this.says, this.onTap);
+
+  @override
+  Widget build(BuildContext context) => InkWell(
+        key: const ValueKey('route'),
+        borderRadius: BorderRadius.circular(3),
+        onTap: onTap,
+        child: Container(
+          padding: const EdgeInsets.fromLTRB(7, 2, 3, 2),
+          decoration: BoxDecoration(
+              border: Border.all(color: context.lineColor),
+              borderRadius: BorderRadius.circular(3)),
+          child: Row(mainAxisSize: MainAxisSize.min, children: [
+            Text(says,
+                style: TextStyle(
+                    fontSize: 12,
+                    fontWeight: FontWeight.w700,
+                    color: context.lineColor)),
+            Icon(Icons.arrow_drop_down, size: 17, color: context.lineColor),
+          ]),
+        ),
+      );
+}
+
 /// StationSign is the exit in use, drawn as a platform's station sign: its name
 /// large, the line's band across the board, and the stations either side of it
 /// -- the exits before and after it in the list, each a tap away.
 class StationSign extends StatelessWidget {
-  final List<String> exits;
+  final Exits exits;
   final String active;
   final String? pending; // the exit being switched to, if any
   final void Function(String exit)? onSwitch;
@@ -150,10 +263,14 @@ class StationSign extends StatelessWidget {
   /// Exits moved from whose connections are still finishing there, with how
   /// many each still carries.
   final Map<String, int> finishing;
+
+  /// Asks for another way to it.
+  final VoidCallback? onRoute;
   const StationSign(
       {super.key,
       required this.exits,
       required this.active,
+      this.onRoute,
       this.pending,
       this.onSwitch,
       this.address,
@@ -162,19 +279,25 @@ class StationSign extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final at = exits.indexOf(active);
-    final (name, own) = exitParts(active.isEmpty ? '—' : active);
+    final one = exits.plain(active), all = exits.all;
+    final at = all.indexOf(one);
+    final inside = insideExit(one);
+    final (name, own) = active.isEmpty
+        ? (tr('Direct'), tr('over its own connection'))
+        : inside != null
+            ? (inside.$1, '')
+            : exitParts(one);
     final address = own.isNotEmpty
         ? own
         : (this.address != null && this.address != name ? this.address! : '');
     // With two exits the other one is simply the next station; with more, the
     // list is a loop line.
     String? prev, next;
-    if (at >= 0 && exits.length == 2) {
-      next = exits[1 - at];
-    } else if (at >= 0 && exits.length > 2) {
-      prev = exits[(at - 1 + exits.length) % exits.length];
-      next = exits[(at + 1) % exits.length];
+    if (at >= 0 && all.length == 2) {
+      next = all[1 - at];
+    } else if (at >= 0 && all.length > 2) {
+      prev = all[(at - 1 + all.length) % all.length];
+      next = all[(at + 1) % all.length];
     }
     final line = context.lineColor;
     return Container(
@@ -196,6 +319,7 @@ class StationSign extends StatelessWidget {
           padding: const EdgeInsets.fromLTRB(24, 20, 24, 14),
           child: Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
             _Numbering(code: 'YB', number: at < 0 ? 0 : at + 1),
+            const SizedBox(width: 8),
             Expanded(
               child: Column(children: [
                 // A new station turns over like a departure board: the old
@@ -218,18 +342,39 @@ class StationSign extends StatelessWidget {
                           child:
                               SlideTransition(position: slide, child: child));
                     },
-                    child: FittedBox(
+                    // A long name is set smaller, down to 22, and from there on
+                    // in two lines.
+                    child: LayoutBuilder(
                       key: ValueKey('station:$name'),
-                      fit: BoxFit.scaleDown,
-                      child: Text(name,
-                          key: const ValueKey('station-name'),
-                          maxLines: 1,
-                          style: TextStyle(
-                              fontSize: 38,
-                              height: 1.1,
-                              fontWeight: FontWeight.w800,
-                              letterSpacing: 1.5,
-                              color: context.ink)),
+                      builder: (context, box) => FittedBox(
+                        fit: BoxFit.scaleDown,
+                        child: ConstrainedBox(
+                          constraints: BoxConstraints(
+                              maxWidth:
+                                  box.maxWidth * context.letters(38) / 22),
+                          child: Text.rich(
+                              TextSpan(text: name, children: [
+                                if (inside != null)
+                                  TextSpan(
+                                      text: insideSuffix,
+                                      style: TextStyle(
+                                          fontSize: 19,
+                                          letterSpacing: 0.4,
+                                          fontWeight: FontWeight.w500,
+                                          color: context.inkFaint)),
+                              ]),
+                              key: const ValueKey('station-name'),
+                              maxLines: 2,
+                              overflow: TextOverflow.ellipsis,
+                              textAlign: TextAlign.center,
+                              style: TextStyle(
+                                  fontSize: 38,
+                                  height: 1.1,
+                                  fontWeight: heavy,
+                                  letterSpacing: 1.5,
+                                  color: context.ink)),
+                        ),
+                      ),
                     ),
                   ),
                 ),
@@ -241,7 +386,7 @@ class StationSign extends StatelessWidget {
                           padding: const EdgeInsets.only(top: 4),
                           child: Text(
                               tr('Changing to {name} …',
-                                  {'name': exitParts(pending!).$1}),
+                                  {'name': exits.words(pending!)}),
                               key: const ValueKey('changing'),
                               style: TextStyle(
                                   fontSize: 13,
@@ -249,14 +394,27 @@ class StationSign extends StatelessWidget {
                                   fontWeight: FontWeight.w600,
                                   color: line)),
                         )
-                      : address.isNotEmpty
+                      : address.isNotEmpty || onRoute != null
                           ? Padding(
                               padding: const EdgeInsets.only(top: 4),
-                              child: Text(address,
-                                  style: TextStyle(
-                                      fontSize: 13,
-                                      letterSpacing: 0.6,
-                                      color: context.inkSoft)),
+                              child: Wrap(
+                                  alignment: WrapAlignment.center,
+                                  crossAxisAlignment: WrapCrossAlignment.center,
+                                  spacing: 10,
+                                  children: [
+                                    if (address.isNotEmpty)
+                                      Text(address,
+                                          style: TextStyle(
+                                              fontSize: 13,
+                                              letterSpacing: 0.6,
+                                              color: context.inkSoft)),
+                                    if (onRoute != null)
+                                      _RouteButton(
+                                          active.isEmpty
+                                              ? tr('Choose an exit')
+                                              : Exits.how(active),
+                                          onRoute!),
+                                  ]),
                             )
                           : const SizedBox(width: double.infinity),
                 ),
@@ -275,13 +433,14 @@ class StationSign extends StatelessWidget {
                                 for (final f in finishing.entries)
                                   _FinishingChip(
                                       key: ValueKey('finishing:${f.key}'),
-                                      exit: exitParts(f.key).$1,
+                                      exit: exits.words(f.key),
                                       connections: f.value),
                               ]),
                         ),
                 ),
               ]),
             ),
+            const SizedBox(width: 8),
             // As wide as the numbering on the left, so the name stays centred.
             SizedBox(
               width: 54,
@@ -434,13 +593,13 @@ class _Numbering extends StatelessWidget {
               style: TextStyle(
                   fontSize: 12,
                   height: 1.0,
-                  fontWeight: FontWeight.w800,
+                  fontWeight: heavy,
                   color: context.ink)),
           Text(number == 0 ? '--' : number.toString().padLeft(2, '0'),
               style: TextStyle(
                   fontSize: 19,
                   height: 1.1,
-                  fontWeight: FontWeight.w800,
+                  fontWeight: heavy,
                   color: context.ink)),
         ]),
       );
@@ -460,7 +619,7 @@ class _Neighbour extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     if (exit == null) return const SizedBox(height: 36);
-    final (name, _) = exitParts(exit!);
+    final name = const Exits().words(exit!);
     final arrow = busy
         ? const SizedBox(
             width: 14,
@@ -521,9 +680,7 @@ class ServiceTile extends StatelessWidget {
           child: Padding(
             padding: const EdgeInsets.fromLTRB(10, 10, 10, 9),
             child: Column(mainAxisSize: MainAxisSize.min, children: [
-              Text(name,
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
+              ExitName(name,
                   style: TextStyle(
                       fontSize: 14,
                       fontWeight: FontWeight.w700,
@@ -631,7 +788,7 @@ class Track {
   final int id;
   final bool active;
   final bool dead;
-  final double? loss; // 0..1; null until measured
+  final double? loss, lossIn; // out and in, 0..1; null until measured
   final int rttMs;
   final int sent;
   final int received;
@@ -640,43 +797,98 @@ class Track {
       required this.active,
       required this.dead,
       required this.loss,
+      this.lossIn,
       required this.rttMs,
       required this.sent,
       required this.received});
 
   factory Track.fromJson(Map<String, dynamic> j) => Track(
         id: (j['id'] as num?)?.toInt() ?? 0,
-        active: j['active'] == true,
+        active: j['active'] == true || j['active_in'] == true,
         dead: j['dead'] == true,
         loss: (j['loss'] as num?)?.toDouble(),
+        lossIn: (j['loss_in'] as num?)?.toDouble(),
         rttMs: (j['rtt_ms'] as num?)?.toInt() ?? 0,
         sent: (j['sent'] as num?)?.toInt() ?? 0,
         received: (j['received'] as num?)?.toInt() ?? 0,
       );
 
-  Service get service => dead
-      ? Service.suspended
-      : (loss == null ? Service.unknown : Service.normal);
+  Service get service =>
+      dead ? Service.suspended : (measured ? Service.normal : Service.unknown);
+
+  bool get measured => loss != null || lossIn != null;
+
+  /// What it loses each way, or as a whole from a core that says no more.
+  String get lost {
+    String pct(double? v) => v == null ? '–' : (v * 100).toStringAsFixed(1);
+    return lossIn == null
+        ? tr('{pct} % lost', {'pct': pct(loss)})
+        : tr('lost ↑{up} ↓{down} %', {'up': pct(loss), 'down': pct(lossIn)});
+  }
 
   String get state => dead
       ? tr('Out of service')
       : (active
           ? tr('In service')
-          : (loss == null ? tr('Being measured') : tr('Standby')));
+          : (measured ? tr('Standby') : tr('Being measured')));
 }
 
-/// TrackBoard lists a session's paths the way a station lists its tracks: which
-/// are carrying trains, which are held in reserve, which are closed.
-class TrackBoard extends StatelessWidget {
+/// One exit or node a client runs for, as the core reports it: the one in
+/// use, a lane's, or both, with its session's paths.
+class ServerRun {
+  final String name;
+  final bool inUse;
+  final List<String> lanes;
+  final int rttMs;
+  final int? connections; // null: the core does not say
+  final int? score; // of its line, out of 100; null: nothing measured yet
   final List<Track> tracks;
+  const ServerRun(
+      {required this.name,
+      this.inUse = false,
+      this.lanes = const [],
+      this.rttMs = 0,
+      this.connections,
+      this.score,
+      this.tracks = const []});
+
+  factory ServerRun.fromJson(Map<String, dynamic> j) => ServerRun(
+        name: exitParts((j['name'] as String?) ?? '').$1,
+        inUse: j['in_use'] == true,
+        lanes: ((j['lanes'] as List?) ?? const [])
+            .map((e) => e.toString())
+            .toList(),
+        rttMs: (j['rtt_ms'] as num?)?.toInt() ?? 0,
+        connections: (j['connections'] as num?)?.toInt(),
+        score: (j['score'] as num?)?.toInt(),
+        tracks: ((j['paths'] as List?) ?? const [])
+            .map((e) => Track.fromJson((e as Map).cast<String, dynamic>()))
+            .toList(),
+      );
+
+  /// Where a track's history is kept: by the server's name and its number.
+  String keyOf(Track t) => '$name#${t.id}';
+}
+
+/// TrackBoard is the servers that run, drawn as a station's departure
+/// timetable: each server a table under a band in the line's colour, as each
+/// direction has on the poster, and each of its tracks a row, its number in
+/// the column the poster gives the hours and its round trip in the large
+/// figures it gives the minutes. Tables sit side by side as many as fit.
+class TrackBoard extends StatelessWidget {
+  final List<ServerRun> servers;
+  final Exits exits;
 
   /// What each track carried at each poll of the last while, in datagrams a
-  /// second both ways, oldest first, by the track's id.
-  final Map<int, List<double>> carried;
-  const TrackBoard(this.tracks, {super.key, this.carried = const {}});
+  /// second both ways, oldest first, by [ServerRun.keyOf].
+  final Map<String, List<double>> carried;
+  const TrackBoard(this.servers,
+      {super.key, this.exits = const Exits(), this.carried = const {}});
+
+  static const double gap = 14, narrowest = 300;
 
   /// The most any track carried at a poll: the top of every track's strip, so
-  /// that one track's can be read against another's.
+  /// that one track's can be read against another's, on any server.
   double get scale {
     var top = 0.0;
     for (final samples in carried.values) {
@@ -688,92 +900,372 @@ class TrackBoard extends StatelessWidget {
   }
 
   @override
+  Widget build(BuildContext context) => Container(
+        padding: const EdgeInsets.all(gap),
+        decoration: BoxDecoration(
+            color: context.board,
+            borderRadius: BorderRadius.circular(12),
+            border: Border.all(color: context.rule)),
+        child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+          LayoutBuilder(builder: (context, box) {
+            // As many columns as fit, then as few as fill the same rows.
+            final fit = ((box.maxWidth + gap) / (narrowest + gap))
+                .floor()
+                .clamp(1, servers.length);
+            final rows = (servers.length / fit).ceil();
+            final columns = (servers.length / rows).ceil();
+            final width = ((box.maxWidth - gap * (columns - 1)) / columns)
+                .floorToDouble();
+            // The tables of a row run as many rows as its longest, as the
+            // poster's do: a server with fewer tracks has empty rows.
+            final rowsOf = <ServerRun, int>{};
+            for (var i = 0; i < servers.length; i += columns) {
+              final chunk = servers.skip(i).take(columns);
+              final most = chunk.map((s) => s.tracks.length).fold(0, math.max);
+              for (final s in chunk) {
+                rowsOf[s] = most;
+              }
+            }
+            return Wrap(spacing: gap, runSpacing: gap, children: [
+              for (final s in servers)
+                SizedBox(
+                    width: width,
+                    child: _Timetable(s, exits,
+                        rows: rowsOf[s]!, carried: carried, scale: scale)),
+            ]);
+          }),
+          // The poster's remarks: how a server with several tracks uses them.
+          if (servers.any((s) => s.tracks.length > 1))
+            Padding(
+              padding: const EdgeInsets.only(top: 12),
+              child:
+                  Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                Plate(tr('Remarks'), color: context.inkSoft),
+                const SizedBox(width: 8),
+                Expanded(
+                    child: Text(
+                        tr('Traffic takes every track that adds speed.'),
+                        style: TextStyle(
+                            fontSize: 11.5,
+                            height: 1.4,
+                            color: context.inkSoft))),
+              ]),
+            ),
+        ]),
+      );
+}
+
+/// A small square-cornered plate, as the ones that name a kind of train:
+/// filled with [color] where [on] is what is written on it, else outlined.
+class Plate extends StatelessWidget {
+  final String text;
+  final Color color;
+  final Color? on;
+  const Plate(this.text, {super.key, required this.color, this.on});
+
+  @override
+  Widget build(BuildContext context) => Container(
+        padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 1),
+        decoration: BoxDecoration(
+            color: on == null ? null : color,
+            border: Border.all(color: color),
+            borderRadius: BorderRadius.circular(2)),
+        child: Text(text,
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            style: TextStyle(
+                fontSize: 11,
+                height: 1.25,
+                fontWeight: FontWeight.w700,
+                color: on ?? color)),
+      );
+}
+
+class _Timetable extends StatelessWidget {
+  final ServerRun server;
+  final Exits exits;
+  final Map<String, List<double>> carried;
+  final double scale;
+  final int rows;
+  const _Timetable(this.server, this.exits,
+      {required this.rows, required this.carried, required this.scale});
+
+  @override
   Widget build(BuildContext context) {
-    TextStyle cell({bool strong = false, Color? color}) => TextStyle(
-        fontSize: 13,
-        fontWeight: strong ? FontWeight.w700 : FontWeight.w400,
-        color: color ?? context.ink,
-        fontFeatures: const [FontFeature.tabularFigures()]);
+    final line = context.lineColor, one = exits.plain(server.name);
+    final onLine = Theme.of(context).colorScheme.onPrimary;
+    // The name large and the words around it small, on whichever side of it
+    // the language has them.
+    final around = tr('for {name}', {'name': '\n'}).split('\n');
+    const small = TextStyle(fontSize: 12, fontWeight: FontWeight.w600);
     return Container(
-      decoration: BoxDecoration(
-          color: context.board,
-          borderRadius: BorderRadius.circular(12),
-          border: Border.all(color: context.rule)),
-      clipBehavior: Clip.antiAlias,
-      child: Column(children: [
-        for (var i = 0; i < tracks.length; i++) ...[
-          if (i > 0) const Divider(),
+      key: ValueKey('timetable:${server.name}'),
+      decoration: BoxDecoration(border: Border.all(color: line)),
+      child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+        Container(
+          color: line,
+          padding: const EdgeInsets.fromLTRB(10, 7, 12, 8),
+          child: Row(children: [
+            Expanded(
+              child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    // Which way the server goes, where the poster has "up" or
+                    // "down": the exit in use, the lanes set to it, or both.
+                    Row(children: [
+                      if (server.inUse) ...[
+                        Plate(tr('In use'), color: onLine, on: line),
+                        const SizedBox(width: 5),
+                      ],
+                      if (one != server.name) ...[
+                        Plate(Exits.how(server.name), color: onLine),
+                        const SizedBox(width: 5),
+                      ],
+                      if (server.lanes.isNotEmpty) ...[
+                        Flexible(
+                            child:
+                                Plate(server.lanes.join(' · '), color: onLine)),
+                        const SizedBox(width: 5),
+                      ],
+                      const SizedBox(width: 3),
+                      Flexible(
+                        flex: 2,
+                        child: Text.rich(
+                            TextSpan(children: [
+                              TextSpan(text: around.first, style: small),
+                              TextSpan(text: one),
+                              TextSpan(text: around.last, style: small),
+                            ]),
+                            overflow: TextOverflow.ellipsis,
+                            maxLines: 1,
+                            style: TextStyle(
+                                fontSize: 18,
+                                height: 1.2,
+                                fontWeight: heavy,
+                                letterSpacing: 0.4,
+                                color: onLine)),
+                      ),
+                    ]),
+                    const SizedBox(height: 2),
+                    Text(
+                        switch (server.connections) {
+                          null => '',
+                          1 => tr('1 connection'),
+                          final n => tr('{n} connections', {'n': n}),
+                        },
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                            fontSize: 11,
+                            height: 1.2,
+                            color: onLine.withValues(alpha: 0.85))),
+                  ]),
+            ),
+            // The score of its line, once there is one; each track has its own
+            // round trip below.
+            if (server.score != null || server.rttMs > 0)
+              Text.rich(
+                  TextSpan(children: [
+                    TextSpan(
+                        text: '${server.score ?? server.rttMs}',
+                        style: TextStyle(fontSize: 24, fontWeight: heavy)),
+                    TextSpan(
+                        text: ' ${server.score == null ? 'ms' : tr('/ 100')}',
+                        style: const TextStyle(fontSize: 11)),
+                  ]),
+                  style: TextStyle(
+                      color: onLine,
+                      fontFeatures: const [FontFeature.tabularFigures()])),
+          ]),
+        ),
+        const _Heads(),
+        for (var i = 0; i < rows; i++)
+          if (i < server.tracks.length)
+            _TrackRow(server.tracks[i],
+                key: ValueKey('track:${server.keyOf(server.tracks[i])}'),
+                shaded: i.isEven,
+                samples: carried[server.keyOf(server.tracks[i])] ?? const [],
+                paintKey: 'carried:${server.keyOf(server.tracks[i])}',
+                scale: scale)
+          else
+            Ruled(shaded: i.isEven, hour: Ruled.pale(context)),
+      ]),
+    );
+  }
+}
+
+/// One row of a timetable: the column of hours down its left edge, unbroken
+/// from row to row, and a tint across every other row.
+class Ruled extends StatelessWidget {
+  static const double height = 42, hours = 38;
+
+  /// The column's colour where nothing leaves.
+  static Color pale(BuildContext context) => Color.alphaBlend(
+      context.lineColor.withValues(alpha: context.isNight ? 0.30 : 0.22),
+      context.board);
+
+  final bool shaded;
+  final Color hour;
+  final Widget? number;
+  final double tallest;
+  final Widget child;
+  const Ruled(
+      {super.key,
+      required this.shaded,
+      required this.hour,
+      this.number,
+      this.tallest = height,
+      this.child = const SizedBox.shrink()});
+
+  @override
+  Widget build(BuildContext context) => Container(
+        // As tall as an empty row, and taller where larger text needs it.
+        constraints: BoxConstraints(minHeight: tallest),
+        color: shaded
+            ? context.lineColor.withValues(alpha: context.isNight ? 0.13 : 0.07)
+            : null,
+        child: Stack(alignment: Alignment.centerLeft, children: [
+          Positioned(
+              left: 0,
+              top: 0,
+              bottom: 0,
+              width: hours,
+              child: ColoredBox(color: hour, child: Center(child: number))),
           Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 9),
-            child: Row(children: [
-              // The track's number plate.
-              Container(
-                width: 30,
-                height: 30,
-                alignment: Alignment.center,
-                decoration: BoxDecoration(
-                    color: tracks[i].active
-                        ? context.lineColor
-                        : context.inkFaint.withValues(alpha: 0.25),
-                    borderRadius: BorderRadius.circular(6)),
-                child: Text('${tracks[i].id + 1}',
+              padding: const EdgeInsets.only(left: hours + 12, right: 12),
+              child: child),
+        ]),
+      );
+}
+
+/// What each column of a timetable is, once at its top, so that the figures
+/// under it stand alone.
+class _Heads extends StatelessWidget {
+  const _Heads();
+
+  @override
+  Widget build(BuildContext context) {
+    Text head(String text, Color color) => Text(text,
+        maxLines: 1,
+        overflow: TextOverflow.ellipsis,
+        style: TextStyle(fontSize: 10, height: 1.2, color: color));
+    return DecoratedBox(
+      decoration: BoxDecoration(
+          border: Border(
+              bottom: BorderSide(
+                  color: context.lineColor.withValues(alpha: 0.45)))),
+      child: Ruled(
+        shaded: false,
+        tallest: 19,
+        hour: context.lineColor,
+        number: head(tr('Track'), Theme.of(context).colorScheme.onPrimary),
+        child: Row(children: [
+          SizedBox(
+              width: _TrackRow.figures,
+              child: head('${tr('Round trip')} ms', context.inkSoft)),
+          SizedBox(
+              width: _TrackRow.words,
+              child: head(tr('State'), context.inkSoft)),
+          Expanded(child: head(tr('last 2 minutes'), context.inkSoft)),
+        ]),
+      ),
+    );
+  }
+}
+
+class _TrackRow extends StatelessWidget {
+  static const double figures = 82, words = 108;
+
+  final Track track;
+  final bool shaded;
+  final List<double> samples;
+  final String paintKey;
+  final double scale;
+  const _TrackRow(this.track,
+      {super.key,
+      required this.shaded,
+      required this.samples,
+      required this.paintKey,
+      required this.scale});
+
+  @override
+  Widget build(BuildContext context) {
+    final line = context.lineColor;
+    final quiet = track.dead || !track.active;
+    const tabular = [FontFeature.tabularFigures()];
+    return Ruled(
+      shaded: shaded,
+      // The track's number where the poster has the hour: the line's colour
+      // where the track carries traffic, pale where it does not.
+      hour: quiet ? Ruled.pale(context) : line,
+      number: Text('${track.id + 1}',
+          style: TextStyle(
+              fontSize: 18,
+              fontWeight: heavy,
+              color: quiet
+                  ? context.inkSoft
+                  : Theme.of(context).colorScheme.onPrimary)),
+      child: Row(children: [
+        // The round trip in the large figures the poster gives the minutes,
+        // and small beside them what it says of a train.
+        SizedBox(
+          width: figures,
+          child: Text(track.rttMs > 0 ? '${track.rttMs}' : '—',
+              maxLines: 1,
+              style: TextStyle(
+                  fontSize: 26,
+                  height: 1.0,
+                  fontWeight: FontWeight.w700,
+                  color: track.dead
+                      ? context.inkFaint
+                      : (track.active ? context.ink : context.inkSoft),
+                  fontFeatures: tabular)),
+        ),
+        SizedBox(
+          width: words,
+          child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(track.state,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
                     style: TextStyle(
-                        fontSize: 15,
-                        fontWeight: FontWeight.w800,
-                        color: tracks[i].active
-                            ? Theme.of(context).colorScheme.onPrimary
-                            : context.ink)),
-              ),
-              const SizedBox(width: 12),
-              SizedBox(
-                  width: 22, child: ServiceMark(tracks[i].service, size: 20)),
-              const SizedBox(width: 10),
-              SizedBox(
-                  width: 124,
-                  child: Text(tracks[i].state,
+                        fontSize: 11.5,
+                        height: 1.3,
+                        fontWeight: quiet ? FontWeight.w500 : FontWeight.w700,
+                        color: track.dead
+                            ? context.stopped
+                            : (quiet ? context.inkSoft : context.ink))),
+                if (track.measured)
+                  Text(track.lost,
+                      maxLines: 1,
                       overflow: TextOverflow.ellipsis,
-                      style: cell(strong: tracks[i].active))),
-              Expanded(
-                  child: Padding(
-                padding: const EdgeInsets.symmetric(horizontal: 12),
-                child: Tooltip(
-                  message: tr('What this track carried, last 2 minutes'),
-                  waitDuration: const Duration(milliseconds: 400),
-                  child: SizedBox(
-                    height: 28,
-                    child: CustomPaint(
-                        key: ValueKey('carried:${tracks[i].id}'),
-                        painter: CarriedPainter(
-                            samples: carried[tracks[i].id] ?? const [],
-                            scale: scale,
-                            color: tracks[i].dead
-                                ? context.inkFaint
-                                : (tracks[i].active
-                                    ? context.lineColor
-                                    : context.inkSoft),
-                            rail: context.rule)),
-                  ),
-                ),
-              )),
-              SizedBox(
-                  width: 92,
-                  child: Text(
-                      tracks[i].loss == null
-                          ? '—'
-                          : tr('{pct} % lost', {
-                              'pct': (tracks[i].loss! * 100).toStringAsFixed(1)
-                            }),
-                      textAlign: TextAlign.right,
-                      style: cell(color: context.inkSoft))),
-              SizedBox(
-                  width: 76,
-                  child: Text(
-                      tracks[i].rttMs > 0 ? '${tracks[i].rttMs} ms' : '—',
-                      textAlign: TextAlign.right,
-                      style: cell(color: context.inkSoft))),
-            ]),
+                      style: TextStyle(
+                          fontSize: 10.5,
+                          height: 1.3,
+                          color: context.inkSoft,
+                          fontFeatures: tabular)),
+              ]),
+        ),
+        Expanded(
+          child: Tooltip(
+            message: tr('What this track carried, last 2 minutes'),
+            waitDuration: const Duration(milliseconds: 400),
+            child: SizedBox(
+              height: 26,
+              child: CustomPaint(
+                  key: ValueKey(paintKey),
+                  painter: CarriedPainter(
+                      samples: samples,
+                      scale: scale,
+                      color: track.dead
+                          ? context.inkFaint
+                          : (track.active ? line : context.inkSoft),
+                      rail: context.rule)),
+            ),
           ),
-        ],
+        ),
       ]),
     );
   }
@@ -900,13 +1392,20 @@ class LaneBoard extends StatelessWidget {
   final List<Lane> lanes;
 
   /// The nodes a lane can be set to.
-  final List<String> exits;
+  final Exits exits;
 
   /// The lane being set just now.
   final String? busy;
   final void Function(String lane, String exit)? onSet;
+
+  /// Asks for a lane's way out, by way of another machine too.
+  final void Function(Lane lane)? onRoute;
   const LaneBoard(this.lanes,
-      {super.key, this.exits = const [], this.busy, this.onSet});
+      {super.key,
+      this.exits = const Exits(),
+      this.busy,
+      this.onSet,
+      this.onRoute});
 
   @override
   Widget build(BuildContext context) {
@@ -915,6 +1414,21 @@ class LaneBoard extends StatelessWidget {
         fontWeight: strong ? FontWeight.w700 : FontWeight.w400,
         color: color ?? context.ink,
         fontFeatures: const [FontFeature.tabularFigures()]);
+    Widget name(Lane l) => Text(l.name,
+        overflow: TextOverflow.ellipsis, style: cell(strong: true));
+    Widget state(Lane l, double size) => Text.rich(
+        TextSpan(children: [
+          TextSpan(text: l.state),
+          if (l.figure != null)
+            TextSpan(
+                text: '  ·  ${l.figure}',
+                style: TextStyle(
+                    color: l.closed ? context.stopped : context.inkFaint)),
+        ]),
+        overflow: TextOverflow.ellipsis,
+        maxLines: 1,
+        style: cell(color: l.closed ? context.stopped : context.inkSoft)
+            .copyWith(fontSize: size));
     return Container(
       decoration: BoxDecoration(
           color: context.board,
@@ -930,46 +1444,33 @@ class LaneBoard extends StatelessWidget {
               SizedBox(
                   width: 22, child: ServiceMark(lanes[i].service, size: 20)),
               const SizedBox(width: 10),
-              SizedBox(
-                  width: 110,
-                  child: Text(lanes[i].name,
-                      overflow: TextOverflow.ellipsis,
-                      style: cell(strong: true))),
-              Expanded(
-                  child: Stack(alignment: Alignment.centerLeft, children: [
-                Positioned.fill(
-                    child: CustomPaint(
-                        key: ValueKey('reach:${lanes[i].name}'),
-                        painter: ReachPainter(lanes[i].service,
-                            color: switch (lanes[i].service) {
-                              Service.normal => context.lineColor,
-                              Service.delayed => context.late,
-                              _ => context.stopped,
-                            }))),
-                Container(
-                    color: context.board,
-                    padding: const EdgeInsets.only(right: 12),
-                    child: Text.rich(
-                        TextSpan(children: [
-                          TextSpan(text: lanes[i].state),
-                          if (lanes[i].figure != null)
-                            TextSpan(
-                                text: '  ·  ${lanes[i].figure}',
-                                style: TextStyle(
-                                    color: lanes[i].closed
-                                        ? context.stopped
-                                        : context.inkFaint)),
-                        ]),
-                        overflow: TextOverflow.ellipsis,
-                        maxLines: 1,
-                        style: cell(
-                            color: lanes[i].closed
-                                ? context.stopped
-                                : context.inkSoft))),
-              ])),
+              if (context.narrow)
+                Expanded(
+                    child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [name(lanes[i]), state(lanes[i], 11)]))
+              else ...[
+                SizedBox(width: 110, child: name(lanes[i])),
+                Expanded(
+                    child: Stack(alignment: Alignment.centerLeft, children: [
+                  Positioned.fill(
+                      child: CustomPaint(
+                          key: ValueKey('reach:${lanes[i].name}'),
+                          painter: ReachPainter(lanes[i].service,
+                              color: switch (lanes[i].service) {
+                                Service.normal => context.lineColor,
+                                Service.delayed => context.late,
+                                _ => context.stopped,
+                              }))),
+                  Container(
+                      color: context.board,
+                      padding: const EdgeInsets.only(right: 12),
+                      child: state(lanes[i], 13)),
+                ])),
+              ],
               const SizedBox(width: 10),
               SizedBox(
-                width: 170,
+                width: context.narrow ? 140 : 170,
                 child: busy == lanes[i].name
                     ? const Center(
                         child: SizedBox(
@@ -985,10 +1486,10 @@ class LaneBoard extends StatelessWidget {
                         items: [
                           // The node it is set to is offered even when the
                           // configuration no longer has it.
-                          for (final e in {...exits, lanes[i].exit})
+                          for (final e in {...exits.all, lanes[i].exit})
                             DropdownMenuItem(
                                 value: e,
-                                child: Text(e,
+                                child: Text(exits.words(e),
                                     overflow: TextOverflow.ellipsis,
                                     style: cell()))
                         ],
@@ -1001,6 +1502,14 @@ class LaneBoard extends StatelessWidget {
                               },
                       ),
               ),
+              if (onRoute != null)
+                IconButton(
+                    key: ValueKey('route:${lanes[i].name}'),
+                    tooltip: tr('Choose a route'),
+                    visualDensity: VisualDensity.compact,
+                    onPressed: busy == null ? () => onRoute!(lanes[i]) : null,
+                    icon: Icon(Icons.alt_route,
+                        size: 18, color: context.inkSoft)),
             ]),
           ),
         ],
@@ -1176,16 +1685,40 @@ String amount(int bytes) {
 class CorePill extends StatelessWidget {
   final bool online;
 
+  /// It answers, and no server has answered it yet.
+  final bool reaching;
+
   /// What is being done to the core just now ("Stopping"), if anything.
   final String? busy;
   final VoidCallback? onStop, onRestart;
+
+  /// Whether it starts with Windows, where [onWithSystem] can say so; and
+  /// what takes it out of the services of Windows again.
+  final bool withSystem;
+  final ValueChanged<bool>? onWithSystem;
+  final VoidCallback? onRemove;
   const CorePill(this.online,
-      {super.key, this.busy, this.onStop, this.onRestart});
+      {super.key,
+      this.reaching = false,
+      this.busy,
+      this.onStop,
+      this.onRestart,
+      this.withSystem = false,
+      this.onWithSystem,
+      this.onRemove});
 
   @override
   Widget build(BuildContext context) {
-    final color = online ? context.running : context.stopped;
-    final menu = busy == null && (onStop != null || onRestart != null);
+    final color = !online
+        ? context.stopped
+        : reaching
+            ? context.late
+            : context.running;
+    final menu = busy == null &&
+        (onStop != null ||
+            onRestart != null ||
+            onWithSystem != null ||
+            onRemove != null);
     final pill = Container(
       padding: EdgeInsets.fromLTRB(12, 6, menu ? 6 : 12, 6),
       decoration: BoxDecoration(
@@ -1204,7 +1737,13 @@ class CorePill extends StatelessWidget {
               height: 8,
               decoration: BoxDecoration(color: color, shape: BoxShape.circle)),
         const SizedBox(width: 7),
-        Text(busy ?? (online ? tr('In service') : tr('No contact')),
+        Text(
+            busy ??
+                (!online
+                    ? tr('No contact')
+                    : reaching
+                        ? tr('Connecting')
+                        : tr('In service')),
             style: TextStyle(
                 fontSize: 12, fontWeight: FontWeight.w600, color: context.ink)),
         if (menu) Icon(Icons.arrow_drop_down, size: 18, color: context.inkSoft),
@@ -1215,7 +1754,12 @@ class CorePill extends StatelessWidget {
       key: const ValueKey('core-menu'),
       tooltip: tr('Service'),
       position: PopupMenuPosition.under,
-      onSelected: (v) => v == 'stop' ? onStop?.call() : onRestart?.call(),
+      onSelected: (v) => switch (v) {
+        'stop' => onStop?.call(),
+        'restart' => onRestart?.call(),
+        'system' => onWithSystem?.call(!withSystem),
+        _ => onRemove?.call(),
+      },
       itemBuilder: (c) => [
         if (onRestart != null)
           PopupMenuItem(
@@ -1233,10 +1777,54 @@ class CorePill extends StatelessWidget {
                   contentPadding: EdgeInsets.zero,
                   leading: const Icon(Icons.stop_circle_outlined),
                   title: Text(tr('Stop service')))),
+        if (onWithSystem != null)
+          PopupMenuItem(
+              value: 'system',
+              child: ListTile(
+                  dense: true,
+                  contentPadding: EdgeInsets.zero,
+                  leading: Icon(withSystem
+                      ? Icons.check_box
+                      : Icons.check_box_outline_blank),
+                  title: Text(tr('Start with {system}', {'system': system})))),
+        if (onRemove != null)
+          PopupMenuItem(
+              value: 'remove',
+              child: ListTile(
+                  dense: true,
+                  contentPadding: EdgeInsets.zero,
+                  leading: const Icon(Icons.delete_outline),
+                  title: Text(tr('Remove from the services of {system}',
+                      {'system': system})))),
       ],
       child: pill,
     );
   }
+}
+
+/// The version, written under the name on the logo: that of the yamabiko which
+/// runs, or the panel's own while none answers. The two are installed apart
+/// and may differ, so a pointer held over it is told both.
+class TrainNumber extends StatelessWidget {
+  final String core, panel; // empty: not known
+  const TrainNumber({super.key, required this.core, required this.panel});
+
+  @override
+  Widget build(BuildContext context) => Tooltip(
+        message: [
+          if (core.isNotEmpty) 'yamabiko $core',
+          if (panel.isNotEmpty) tr('panel {version}', {'version': panel}),
+        ].join(' · '),
+        child: Text(core.isNotEmpty ? core : panel,
+            key: const ValueKey('version'),
+            style: TextStyle(
+                fontStyle: FontStyle.italic, // as the name's lettering
+                fontSize: 11,
+                height: 1.1,
+                fontWeight: FontWeight.w600,
+                color: context.inkSoft,
+                fontFeatures: const [FontFeature.tabularFigures()])),
+      );
 }
 
 /// The strip under the bar after settings were saved: yamabiko reads them when
@@ -1244,36 +1832,90 @@ class CorePill extends StatelessWidget {
 class RestartNotice extends StatelessWidget {
   /// Restarts yamabiko; null when the panel cannot start it itself.
   final VoidCallback? onRestart;
-  final VoidCallback onDismiss;
+  final VoidCallback? onDismiss;
+
+  /// What it says and what its button does, where it is another reason.
+  final String? says, does;
+
+  /// What it says is under way.
+  final bool busy;
   const RestartNotice(
-      {super.key, required this.onRestart, required this.onDismiss});
+      {super.key,
+      required this.onRestart,
+      this.onDismiss,
+      this.says,
+      this.does,
+      this.busy = false});
 
   @override
   Widget build(BuildContext context) => Container(
         width: double.infinity,
-        padding: const EdgeInsets.fromLTRB(28, 6, 16, 6),
+        padding: EdgeInsets.fromLTRB(context.side, 6, 16, 6),
         decoration: BoxDecoration(
             color: context.late.withValues(alpha: 0.12),
             border: Border(bottom: BorderSide(color: context.rule))),
         child: Row(children: [
-          Icon(Icons.info_outline, size: 18, color: context.late),
+          busy
+              ? SizedBox(
+                  width: 18,
+                  height: 18,
+                  child: CircularProgressIndicator(
+                      strokeWidth: 2, color: context.late))
+              : Icon(Icons.info_outline, size: 18, color: context.late),
           const SizedBox(width: 10),
           Expanded(
               child: Text(
-                  onRestart != null
-                      ? tr('Saved. yamabiko takes its settings when it starts.')
-                      : tr(
-                          'Saved. Restart yamabiko for the settings to take effect.'),
+                  says ??
+                      (onRestart != null
+                          ? tr(
+                              'Saved. yamabiko takes its settings when it starts.')
+                          : tr(
+                              'Saved. Restart yamabiko for the settings to take effect.')),
                   style: TextStyle(fontSize: 13, color: context.ink))),
           if (onRestart != null)
             FilledButton.tonalIcon(
                 onPressed: onRestart,
                 icon: const Icon(Icons.restart_alt, size: 18),
-                label: Text(tr('Restart service'))),
-          IconButton(
-              tooltip: tr('Later'),
-              icon: const Icon(Icons.close, size: 18),
-              onPressed: onDismiss),
+                label: Text(does ?? tr('Restart service'))),
+          // As tall with nothing to press.
+          onDismiss == null
+              ? const SizedBox(height: 48)
+              : IconButton(
+                  tooltip: tr('Later'),
+                  icon: const Icon(Icons.close, size: 18),
+                  onPressed: onDismiss),
+        ]),
+      );
+}
+
+/// The server that is to answer before anything goes through the tunnel, and
+/// what came of the last try.
+class Waiting extends StatelessWidget {
+  final String name, problem;
+  const Waiting(this.name, this.problem, {super.key});
+
+  @override
+  Widget build(BuildContext context) => Ground(
+        child: Row(children: [
+          SizedBox(
+              width: 16,
+              height: 16,
+              child: CircularProgressIndicator(
+                  strokeWidth: 2, color: context.late)),
+          const SizedBox(width: 14),
+          Expanded(
+            child:
+                Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+              Text(tr('Connecting to {name}', {'name': name}),
+                  style: TextStyle(
+                      fontSize: 15,
+                      fontWeight: FontWeight.w700,
+                      color: context.ink)),
+              if (problem.isNotEmpty)
+                Text(problem,
+                    style: TextStyle(fontSize: 12, color: context.inkSoft)),
+            ]),
+          ),
         ]),
       );
 }
@@ -1284,12 +1926,20 @@ class TopTab extends StatelessWidget {
   final IconData icon;
   final String label;
   final bool selected;
+
+  /// The page has changes that wait to be saved.
+  final bool unsaved;
+
+  /// It is as wide as it is given, and its label no larger than fits there.
+  final bool shares;
   final VoidCallback onTap;
   const TopTab(
       {super.key,
       required this.icon,
       required this.label,
       required this.selected,
+      this.unsaved = false,
+      this.shares = false,
       required this.onTap});
 
   /// How wide the mark under the selected tab is.
@@ -1312,26 +1962,36 @@ class TopTab extends StatelessWidget {
       textScaler: MediaQuery.textScalerOf(context),
       maxLines: 1,
     )..layout();
-    final width = math.max(bold.width, _markWidth).ceilToDouble();
+    final width = shares
+        ? double.infinity
+        : math.max(bold.width, _markWidth).ceilToDouble();
     bold.dispose();
     return InkWell(
       onTap: onTap,
       borderRadius: BorderRadius.circular(10),
       child: Padding(
-        padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 6),
+        padding: EdgeInsets.symmetric(horizontal: shares ? 3 : 16, vertical: 6),
         child: SizedBox(
           width: width,
           child: Column(mainAxisSize: MainAxisSize.min, children: [
-            Icon(icon, size: 24, color: color),
+            Tooltip(
+              message: unsaved ? tr('Changes here are not saved') : '',
+              child: Badge(
+                  isLabelVisible: unsaved,
+                  backgroundColor: context.late,
+                  child: Icon(icon, size: 24, color: color)),
+            ),
             const SizedBox(height: 3),
-            Text(label,
-                maxLines: 1,
-                softWrap: false,
-                overflow: TextOverflow.visible,
-                style: TextStyle(
-                    fontSize: size,
-                    fontWeight: selected ? FontWeight.w700 : FontWeight.w500,
-                    color: selected ? context.ink : context.inkSoft)),
+            FittedBox(
+              fit: BoxFit.scaleDown,
+              child: Text(label,
+                  maxLines: 1,
+                  softWrap: false,
+                  style: TextStyle(
+                      fontSize: size,
+                      fontWeight: selected ? FontWeight.w700 : FontWeight.w500,
+                      color: selected ? context.ink : context.inkSoft)),
+            ),
             const SizedBox(height: 5),
             SizedBox(
               width: _markWidth,

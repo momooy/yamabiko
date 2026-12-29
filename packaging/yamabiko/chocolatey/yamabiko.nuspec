@@ -17,7 +17,7 @@
     <releaseNotes>https://github.com/AFK-in-RL/yamabiko/releases/tag/v{{VERSION}}</releaseNotes>
     <tags>tunnel vpn proxy socks5 split-tunneling</tags>
     <summary>A client for tsubasa tunnels, with split routing and a desktop panel.</summary>
-    <description>yamabiko connects to a tsubasa server and carries this computer's traffic through it: as a network adapter (Administrator, and wintun.dll beside yamabiko.exe, from https://www.wintun.net) or as a local SOCKS5 and HTTP proxy that needs neither. It keeps domestic addresses and names off the tunnel, can route by application, and switches between servers without dropping connections. The package puts yamabiko and the desktop panel, yamabiko_gui, on the PATH.
+    <description>yamabiko connects to a tsubasa server and carries this computer's traffic through it: as a network adapter (which needs Administrator) or as a local SOCKS5 and HTTP proxy (which does not). It keeps domestic addresses and names off the tunnel, can route by application, and switches between servers without dropping connections. The package puts yamabiko and the desktop panel, yamabiko_gui, on the PATH.
 
 It is under the PolyForm Noncommercial License 1.0.0: free to use, change and pass on for any noncommercial purpose.</description>
   </metadata>

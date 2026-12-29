@@ -6,55 +6,56 @@ import (
 	"context"
 	"fmt"
 	"net"
-	"os"
+	"net/http"
 	"path/filepath"
 	"strings"
 	"time"
+
+	"github.com/AFK-in-RL/tsubasa/local"
 )
 
-// controlListen opens what `control` names: a loopback address and port, or
-// unix:PATH, a socket file, PATH taken from the directory of the config file
-// where it is relative. The socket is given to the config file's owner: who
-// may change the config may drive yamabiko, and nobody else.
-func controlListen(addr, cfgPath string) (ln net.Listener, where string, err error) {
-	path, ok := strings.CutPrefix(addr, "unix:")
-	if !ok {
-		ln, err = net.Listen("tcp", addr)
-		return ln, "http://" + addr + "/", err
-	}
-	if !filepath.IsAbs(path) && cfgPath != "" {
-		path = filepath.Join(filepath.Dir(cfgPath), path)
-	}
-	if len(path) > maxSocketPath {
-		return nil, "", fmt.Errorf("the socket %s is a path of %d bytes, and this system takes %d at most: name a shorter one", path, len(path), maxSocketPath)
-	}
-	if fi, err := os.Lstat(path); err == nil {
-		if fi.Mode()&os.ModeSocket == 0 {
-			return nil, "", fmt.Errorf("%s is there and is not a socket; yamabiko leaves it as it is", path)
-		}
-		if c, err := net.DialTimeout("unix", path, time.Second); err == nil {
-			c.Close()
-			return nil, "", fmt.Errorf("another yamabiko answers at %s", path)
-		}
-		_ = os.Remove(path) // left by a run that did not get to remove it
-	}
-	if ln, err = net.Listen("unix", path); err != nil {
-		return nil, "", err
-	}
-	if err := giveSocket(path, cfgPath); err != nil {
-		ln.Close()
-		return nil, "", fmt.Errorf("the socket %s: %w", path, err)
-	}
-	return ln, "unix:" + path, nil
+// socketOf is the socket file by which yamabiko is driven where its configuration names an
+// address and port, which is there to look alone (lookable): beside it, and called as it is.
+func socketOf(cfgPath string) string {
+	return "unix:" + strings.TrimSuffix(filepath.Base(cfgPath), filepath.Ext(cfgPath)) + ".sock"
 }
 
-// viaSocket marks a request that came through the socket: the file's
-// permissions have said who may make it.
-type viaSocket struct{}
+// lookable is what anybody on this machine is told at an address and port: how yamabiko does. The
+// last two end an update, which the panel of 313.05 may have begun there: it hears that what it
+// put on trial runs, and has it stay.
+var lookable = []string{"GET /{$}", "GET /status", "GET /healthz", "GET /metrics", "GET /names", "GET /names/try", "GET /flows", "GET /connections",
+	"GET /v1/about", "POST /v1/settings/keep"}
 
-func markSocket(ctx context.Context, c net.Conn) context.Context {
-	if _, ok := c.(*net.UnixConn); ok {
-		return context.WithValue(ctx, viaSocket{}, true)
+// controlListen opens what `control` names (local.Listen). The configuration of a service is not
+// for its user to write, and he has the socket all the same.
+func controlListen(addr, cfgPath string) (ln net.Listener, where string, err error) {
+	if path, ok := strings.CutPrefix(addr, "unix:"); ok {
+		addr = "unix:" + besideConfig(path, cfgPath)
 	}
-	return ctx
+	ln, where, err = local.Listen(addr, cfgPath)
+	if err != nil || serviceRun.user == "" {
+		return ln, where, err
+	}
+	if err := giveToUser(strings.TrimPrefix(where, "unix:")); err != nil {
+		ln.Close()
+		return nil, "", fmt.Errorf("the socket %s: %w", where, err)
+	}
+	return ln, where, nil
+}
+
+// overControl is a client of the yamabiko that runs with a configuration whose control is addr,
+// whatever host it is given: by the socket file, or if there is none, as with one up to 313.05,
+// at the address.
+func overControl(addr, cfgPath string) *http.Client {
+	path, only := strings.CutPrefix(addr, "unix:")
+	if !only {
+		path = strings.TrimPrefix(socketOf(cfgPath), "unix:")
+	}
+	return &http.Client{Timeout: 5 * time.Second, Transport: &http.Transport{DisableKeepAlives: true, DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+		c, err := new(net.Dialer).DialContext(ctx, "unix", besideConfig(path, cfgPath))
+		if err != nil && !only {
+			c, err = new(net.Dialer).DialContext(ctx, "tcp", addr)
+		}
+		return c, err
+	}}}
 }

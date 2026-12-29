@@ -5,6 +5,8 @@ package names
 import (
 	"encoding/binary"
 	"net/netip"
+
+	"github.com/AFK-in-RL/tsubasa/checksum"
 )
 
 // datagram is a UDP packet taken apart.
@@ -74,30 +76,13 @@ func buildUDP(src, dst netip.AddrPort, payload []byte) (pkt []byte, ok bool) {
 	binary.BigEndian.PutUint16(udp[2:], dst.Port())
 	binary.BigEndian.PutUint16(udp[4:], uint16(n))
 	copy(udp[8:], payload)
-	c := fold(sum16(udp, sum16(pkt[8:40], 17+uint32(n))))
-	if c == 0 {
-		c = 0xffff
-	}
-	binary.BigEndian.PutUint16(udp[6:], c)
+	binary.BigEndian.PutUint16(udp[6:], checksum.UDP(17+uint32(n), pkt[8:]))
 	return pkt, true
 }
 
-func sum16(b []byte, s uint32) uint32 {
-	i := 0
-	for ; i+1 < len(b); i += 2 {
-		s += uint32(b[i])<<8 | uint32(b[i+1])
-	}
-	if i < len(b) {
-		s += uint32(b[i]) << 8
-	}
-	return s
-}
-
-func fold(s uint32) uint16 {
-	for s>>16 != 0 {
-		s = s&0xffff + s>>16
-	}
-	return ^uint16(s)
+// Packet is the UDP packet from src to dst with payload in it.
+func Packet(src, dst netip.AddrPort, payload []byte) (pkt []byte, ok bool) {
+	return buildUDP(src, dst, payload)
 }
 
 // buildUDP4 makes the IPv4 UDP packet that carries payload from src to dst,
@@ -115,16 +100,12 @@ func buildUDP4(src, dst netip.AddrPort, payload []byte) (pkt []byte, ok bool) {
 	s, d := src.Addr().As4(), dst.Addr().As4()
 	copy(pkt[12:], s[:])
 	copy(pkt[16:], d[:])
-	binary.BigEndian.PutUint16(pkt[10:], fold(sum16(pkt[:20], 0)))
+	checksum.Header(pkt)
 	udp := pkt[20:]
 	binary.BigEndian.PutUint16(udp, src.Port())
 	binary.BigEndian.PutUint16(udp[2:], dst.Port())
 	binary.BigEndian.PutUint16(udp[4:], uint16(len(udp)))
 	copy(udp[8:], payload)
-	c := fold(sum16(udp, sum16(pkt[12:20], 17+uint32(len(udp)))))
-	if c == 0 {
-		c = 0xffff // zero would mean "no checksum"
-	}
-	binary.BigEndian.PutUint16(udp[6:], c)
+	binary.BigEndian.PutUint16(udp[6:], checksum.UDP(17+uint32(len(udp)), pkt[12:]))
 	return pkt, true
 }

@@ -6,8 +6,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log"
 	"net"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/AFK-in-RL/yamabiko/internal/yamabiko"
@@ -15,6 +17,44 @@ import (
 
 // startWait is how long Start waits for the tunnel and the proxy to come up.
 const startWait = 20 * time.Second
+
+// Protector keeps one of this program's own sockets outside the adapter, on
+// a system that does not do so by itself: Android's VpnService.protect. It
+// is called with the socket's file descriptor before the socket connects,
+// for every socket the proxy opens towards the exit. Returning false
+// fails that connection rather than letting it ride in the tunnel.
+type Protector interface {
+	Protect(fd int) bool
+}
+
+// protectControl is a Protector as the net.Dialer.Control a proxy's
+// sockets are opened through.
+func protectControl(p Protector) func(network, address string, c syscall.RawConn) error {
+	return protectControlLog(p, log.Printf)
+}
+
+// protectControlLog is protectControl, telling logf of what was refused.
+func protectControlLog(p Protector, logf func(string, ...any)) func(network, address string, c syscall.RawConn) error {
+	if p == nil {
+		return nil
+	}
+	return func(network, address string, c syscall.RawConn) error {
+		var refused bool
+		err := c.Control(func(fd uintptr) {
+			refused = !p.Protect(int(fd))
+		})
+		if err != nil {
+			logf("yamabiko: protect: %s socket to %s: %v", network, address, err)
+			return err
+		}
+		if refused {
+			err = fmt.Errorf("protect refused the %s socket to %s: it would ride in the tunnel", network, address)
+			logf("yamabiko: %v", err)
+			return err
+		}
+		return nil
+	}
+}
 
 // Logger takes what a Proxy says, a line a call and without a time. It is
 // called from several goroutines at once, and is not to call the Proxy.
@@ -156,8 +196,7 @@ func (x *Proxy) Stop() {
 // comes; but with nothing to carry it wakes the phone once in most of a
 // minute, and not many times a second. What the carrier's address translator
 // forgets the tunnel for sooner than that arrives with the next such time.
-// It holds for tunnels yet to come, and when the proxy is started again. A
-// tunnel over TCP (transport = "tcp") does not rest.
+// It holds for tunnels yet to come, and when the proxy is started again.
 func (x *Proxy) SetResting(on bool) { x.rest.Set(on) }
 
 // Check has the tunnel see at once whether it still carries, and be made again

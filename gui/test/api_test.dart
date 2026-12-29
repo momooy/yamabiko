@@ -32,8 +32,54 @@ void main() {
     addTearDown(api.close);
     expect((await api.status()).active, 'a');
     expect(asked, 'GET /status localhost');
-    // An address and port is asked as before.
     expect(Api.at('http://127.0.0.1:9311').base, 'http://127.0.0.1:9311');
+  });
+
+  // Where the configuration names an address and port, a core only tells there
+  // and is driven by the file beside it; one of before has no such file.
+  test('Api.at goes by the file as long as there is one', () async {
+    final dir = await Directory.systemTemp.createTemp('yamabiko-gui');
+    addTearDown(() => dir.delete(recursive: true));
+    final path = '${dir.path}${Platform.pathSeparator}yamabiko.sock';
+    Future<HttpServer> core(Object at, String says) async {
+      final server = await HttpServer.bind(at, 0);
+      server.listen((r) => r.response
+        ..write(jsonEncode({
+          'active': says,
+          'exits': [says]
+        }))
+        ..close());
+      return server;
+    }
+
+    final there = await core('127.0.0.1', 'at the address');
+    addTearDown(there.close);
+    final address = 'http://127.0.0.1:${there.port}';
+    final api = Api.at(address, beside: path);
+    addTearDown(api.close);
+    expect(api.address, '127.0.0.1:${there.port}');
+    Future<String> asked(Api api) async {
+      try {
+        return (await api.status()).active;
+      } on NoContact {
+        return (await api.status()).active; // the connection it had was closed
+      }
+    }
+
+    expect(await asked(api), 'at the address');
+    final file = await core(
+        InternetAddress(path, type: InternetAddressType.unix), 'by the file');
+    final later = Api.at(address, beside: path);
+    addTearDown(later.close);
+    expect(await asked(later), 'by the file');
+    await file.close(force: true);
+    expect(await asked(later), 'at the address',
+        reason: 'an update that went back to the one of before');
+
+    final long = Api.at(address, beside: '${dir.path}/${'d' * 200}.sock');
+    addTearDown(long.close);
+    expect(await asked(long), 'at the address',
+        reason: 'no file can have such a path');
   });
 
   test('switchExit uses POST and preserves the exit name', () async {
@@ -99,7 +145,7 @@ void main() {
       'exits': ['a', 'b'],
     });
     expect(status.active, 'a');
-    expect(status.exits, ['a', 'b']);
+    expect(status.exits.all, ['a', 'b']);
     expect(status.stats, isEmpty);
     expect(status.hops, isEmpty);
   });

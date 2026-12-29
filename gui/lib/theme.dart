@@ -29,10 +29,11 @@ const List<Line> kLines = [
   Line('Toki', 'とき', Color(0xFFD9457A)),
 ];
 
-/// The chosen line and whether the panel is in its night colours.
+/// The chosen line and whether the panel is in its night colours; null: as the
+/// system is.
 class Look {
   final int line;
-  final bool night;
+  final bool? night;
   const Look(this.line, this.night);
 
   Line get lineOf => kLines[line.clamp(0, kLines.length - 1)];
@@ -58,8 +59,8 @@ String settingsFile(String name) {
 
 String _lookFile() => settingsFile('look');
 
-/// parseLook reads what saveLook wrote: "line night", two small integers. Anything
-/// else is the default look.
+/// parseLook reads what saveLook wrote: "line night", two small integers, the
+/// second 2 for as the system is. Anything else is the default look.
 Look parseLook(String text) {
   final parts = text.trim().split(RegExp(r'\s+'));
   if (parts.length != 2) return const Look(0, false);
@@ -68,7 +69,7 @@ Look parseLook(String text) {
   if (line == null || night == null || line < 0 || line >= kLines.length) {
     return const Look(0, false);
   }
-  return Look(line, night == 1);
+  return Look(line, night == 2 ? null : night == 1);
 }
 
 Future<void> loadLook() async {
@@ -85,7 +86,8 @@ Future<void> saveLook(Look value) async {
   try {
     final f = File(_lookFile());
     await f.parent.create(recursive: true);
-    await f.writeAsString('${value.line} ${value.night ? 1 : 0}');
+    final night = switch (value.night) { null => 2, true => 1, false => 0 };
+    await f.writeAsString('${value.line} $night');
   } catch (_) {
     /* best effort: the look still applies to this run */
   }
@@ -103,7 +105,7 @@ extension BoardColors on BuildContext {
   /// Text, and two lighter weights of it for labels and for hints.
   Color get ink => _scheme.onSurface;
   Color get inkSoft => _scheme.onSurface.withValues(alpha: 0.64);
-  Color get inkFaint => _scheme.onSurface.withValues(alpha: 0.42);
+  Color get inkFaint => _scheme.onSurface.withValues(alpha: 0.55);
 
   /// A board's face, the tinted ground boards sit on, and the rule between rows.
   Color get board => _scheme.surface;
@@ -118,6 +120,18 @@ extension BoardColors on BuildContext {
       isNight ? const Color(0xFFFF6B57) : const Color(0xFFE5381E);
 }
 
+/// How much room the window has.
+extension Room on BuildContext {
+  /// A phone's, or what a window beside another is left.
+  bool get narrow => MediaQuery.sizeOf(this).width < 600;
+
+  /// What a page keeps clear at its sides.
+  double get side => narrow ? 16 : 28;
+
+  /// The width of a column that takes [width] by letters of the usual size.
+  double letters(double width) => MediaQuery.textScalerOf(this).scale(width);
+}
+
 /// The fonts text falls back to, by language. Latin first; then, for the
 /// characters Chinese and Japanese share, a font of the language shown, so
 /// that a line is not set half in one country's letterforms and half in the
@@ -125,6 +139,7 @@ extension BoardColors on BuildContext {
 List<String> fontFallback(Lang l) => switch (l) {
       Lang.zh => const [
           'Segoe UI',
+          '.AppleSystemUIFont',
           'Microsoft YaHei UI',
           'Microsoft YaHei',
           'PingFang SC',
@@ -133,6 +148,7 @@ List<String> fontFallback(Lang l) => switch (l) {
         ],
       _ => const [
           'Segoe UI',
+          '.AppleSystemUIFont',
           'Yu Gothic UI',
           'Meiryo',
           'Hiragino Sans',
@@ -141,9 +157,26 @@ List<String> fontFallback(Lang l) => switch (l) {
         ],
     };
 
+/// The heaviest letters. Apple's Chinese and Japanese ones go no further than 600, and what the
+/// engine makes of those for 800 has gaps where strokes cross.
+final FontWeight heavy =
+    Platform.isIOS || Platform.isMacOS ? FontWeight.w700 : FontWeight.w800;
+
+/// What a program says or is told: every letter is as wide as the next.
+const mono = TextStyle(
+    fontSize: 12,
+    height: 1.4,
+    fontFamily: 'Consolas',
+    fontFamilyFallback: [
+      'Menlo',
+      'Cascadia Mono',
+      'DejaVu Sans Mono',
+      'monospace'
+    ]);
+
 ThemeData buildTheme(Look l) {
   final line = l.lineOf.color;
-  final night = l.night;
+  final night = l.night ?? false;
   final surface = night ? const Color(0xFF141816) : Colors.white;
   final onSurface = night ? const Color(0xFFECEFEC) : const Color(0xFF202020);
   final accent = night ? Color.lerp(line, Colors.white, 0.28)! : line;
@@ -215,6 +248,7 @@ ThemeData buildTheme(Look l) {
       side: BorderSide(color: scheme.outlineVariant),
     ),
     dialogTheme: DialogThemeData(
+      insetPadding: const EdgeInsets.symmetric(horizontal: 16, vertical: 24),
       backgroundColor: surface,
       surfaceTintColor: Colors.transparent,
       shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(20)),

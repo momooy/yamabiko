@@ -46,8 +46,7 @@ type tunMux struct {
 type tunPort struct {
 	m       *tunMux
 	in      chan *[]byte
-	prev    *[]byte // the packet last returned, back to the pool on the next read
-	timer   *time.Timer
+	prev    *[]byte       // the packet last returned, back to the pool on the next read
 	wake    chan struct{} // WakeRead: a read that waits returns now
 	retired atomic.Bool
 	lastUse atomic.Int64 // unix nanoseconds: the last packet of a connection it carries
@@ -67,20 +66,21 @@ type muxFlow struct {
 }
 
 type muxEntry struct {
-	port    *tunPort
-	last    time.Time
-	closing bool // a FIN or RST went by
+	port     *tunPort
+	last     time.Time
+	closing  bool // a FIN or RST went by
+	began    time.Time
+	up, down uint64 // bytes, headers and all
 }
 
 const (
-	muxQueue       = 1024
-	muxBufSize     = 2048 // a TUN packet (its MTU is well under); larger ones get their own
-	muxMaxFlows    = 1 << 16
-	muxIdleTCP     = 10 * time.Minute
-	muxIdleOther   = 2 * time.Minute
-	muxClosingTCP  = 30 * time.Second
-	muxSweepEvery  = 10 * time.Second
-	muxReadTimeout = time.Second
+	muxQueue      = 1024
+	muxBufSize    = 2048 // a TUN packet (its MTU is well under); larger ones get their own
+	muxMaxFlows   = 1 << 16
+	muxIdleTCP    = 10 * time.Minute
+	muxIdleOther  = 2 * time.Minute
+	muxClosingTCP = 30 * time.Second
+	muxSweepEvery = 10 * time.Second
 )
 
 // newTunMux shares app out: what it reads goes to the ports, and what they
@@ -94,9 +94,7 @@ func newTunMux(app relay.PacketIO) *tunMux {
 
 // Port is a new port, inactive until Activate.
 func (m *tunMux) Port() *tunPort {
-	t := time.NewTimer(time.Hour)
-	t.Stop()
-	return &tunPort{m: m, in: make(chan *[]byte, muxQueue), timer: t, wake: make(chan struct{}, 1)}
+	return &tunPort{m: m, in: make(chan *[]byte, muxQueue), wake: make(chan struct{}, 1)}
 }
 
 // Activate sends new connections to p from now on; those under way stay
@@ -122,34 +120,39 @@ func (m *tunMux) Place(f tunPlacer) {
 
 // Run reads the device until ctx ends or the device fails.
 func (m *tunMux) Run(ctx context.Context) error {
+	defer relay.WakeAtEnd(ctx, m.app)()
 	for ctx.Err() == nil {
 		pkt, err := m.app.ReadPacket()
 		if err != nil {
 			if errors.Is(err, relay.ErrNoPacket) {
-				m.maybeSweep(time.Now())
 				continue
 			}
 			return err
 		}
-		p := m.portFor(pkt, time.Now())
-		if p == nil {
-			continue // no client yet
-		}
-		var bp *[]byte
-		if len(pkt) <= muxBufSize {
-			bp = m.pool.Get().(*[]byte)
-			*bp = append((*bp)[:0], pkt...)
-		} else {
-			b := append([]byte(nil), pkt...)
-			bp = &b
-		}
-		select {
-		case p.in <- bp:
-		default: // the client is not keeping up: dropped, as a full queue would
-			m.put(bp)
-		}
+		m.send(pkt)
 	}
 	return ctx.Err()
+}
+
+// send has pkt go by the client that carries what it is of.
+func (m *tunMux) send(pkt []byte) {
+	p := m.portFor(pkt, time.Now())
+	if p == nil {
+		return // no client yet
+	}
+	var bp *[]byte
+	if len(pkt) <= muxBufSize {
+		bp = m.pool.Get().(*[]byte)
+		*bp = append((*bp)[:0], pkt...)
+	} else {
+		b := append([]byte(nil), pkt...)
+		bp = &b
+	}
+	select {
+	case p.in <- bp:
+	default: // the client is not keeping up: dropped, as a full queue would
+		m.put(bp)
+	}
 }
 
 func (m *tunMux) put(bp *[]byte) {
@@ -178,14 +181,15 @@ func (m *tunMux) portFor(pkt []byte, now time.Time) *tunPort {
 	}
 	if e := m.flows[k]; e != nil && !e.port.retired.Load() {
 		e.last = now
+		e.up += uint64(len(pkt))
 		e.closing = e.closing || closing
 		e.port.lastUse.Store(now.UnixNano())
 		m.mu.Unlock()
 		return e.port
 	}
 	// A new connection, or one whose client has been retired. The placer is
-	// asked outside the lock: it has locks of its own. Only Run calls portFor,
-	// so nobody places the same connection meanwhile.
+	// asked outside the lock: it has locks of its own. Of what was held up on its
+	// way (names.Packets) another may be placed meanwhile, and is put where this is.
 	m.mu.Unlock()
 	p := m.placed(place, pkt)
 	if p == nil {
@@ -198,11 +202,12 @@ func (m *tunMux) portFor(pkt []byte, now time.Time) *tunPort {
 		if len(m.flows) >= muxMaxFlows {
 			return p // too many to remember: new ones are not kept apart
 		}
-		e = &muxEntry{}
+		e = &muxEntry{began: now}
 		m.flows[k] = e
 	}
 	e.port = p
 	e.last = now
+	e.up += uint64(len(pkt))
 	e.closing = e.closing || closing
 	p.lastUse.Store(now.UnixNano())
 	return p
@@ -221,14 +226,8 @@ func (m *tunMux) placed(place tunPlacer, pkt []byte) *tunPort {
 	return m.active
 }
 
-func (m *tunMux) maybeSweep(now time.Time) {
-	m.mu.Lock()
-	if now.Sub(m.lastSweep) > muxSweepEvery {
-		m.sweepLocked(now)
-	}
-	m.mu.Unlock()
-}
-
+// sweepLocked forgets the connections that are over. It is done as packets
+// come, now and then, and before anyone is told of them.
 func (m *tunMux) sweepLocked(now time.Time) {
 	m.lastSweep = now
 	for k, e := range m.flows {
@@ -263,14 +262,26 @@ func (m *tunMux) inbound(p *tunPort, pkt []byte, now time.Time) {
 		return
 	}
 	e.last = now
+	e.down += uint64(len(pkt))
 	e.closing = e.closing || closing
 	p.lastUse.Store(now.UnixNano())
+}
+
+// each gives f every connection carried as packets.
+func (m *tunMux) each(f func(muxFlow, muxEntry)) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.sweepLocked(time.Now())
+	for k, e := range m.flows {
+		f(k, *e)
+	}
 }
 
 // Flows counts the connections p carries.
 func (m *tunMux) Flows(p *tunPort) int {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	m.sweepLocked(time.Now())
 	n := 0
 	for _, e := range m.flows {
 		if e.port == p {
@@ -280,8 +291,8 @@ func (m *tunMux) Flows(p *tunPort) int {
 	return n
 }
 
-// ReadPacket is the next packet for this port's client: none, after a
-// second, while the port has none to give.
+// ReadPacket is the next packet for this port's client, or none once it is
+// woken.
 func (p *tunPort) ReadPacket() ([]byte, error) {
 	if p.prev != nil {
 		p.m.put(p.prev)
@@ -293,20 +304,11 @@ func (p *tunPort) ReadPacket() ([]byte, error) {
 		return *bp, nil
 	default:
 	}
-	p.timer.Reset(muxReadTimeout)
 	select {
 	case bp := <-p.in:
-		if !p.timer.Stop() {
-			<-p.timer.C
-		}
 		p.prev = bp
 		return *bp, nil
 	case <-p.wake:
-		if !p.timer.Stop() {
-			<-p.timer.C
-		}
-		return nil, relay.ErrNoPacket
-	case <-p.timer.C:
 		return nil, relay.ErrNoPacket
 	}
 }
@@ -332,10 +334,8 @@ func (p *tunPort) WritePacket(pkt []byte) error {
 // Close does not close the device, which the other ports share.
 func (p *tunPort) Close() error { return nil }
 
-// Quiet says whether nothing of p's connections has gone either way for d.
-func (p *tunPort) Quiet(d time.Duration) bool {
-	return time.Since(time.Unix(0, p.lastUse.Load())) >= d
-}
+// LastUse is when something of p's connections last went either way.
+func (p *tunPort) LastUse() time.Time { return time.Unix(0, p.lastUse.Load()) }
 
 // flowOf reads a packet's connection: the protocol and both ends, for TCP and
 // UDP over IPv4 or IPv6 (no extension headers); closing says a TCP FIN or RST.

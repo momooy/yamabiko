@@ -107,7 +107,7 @@ class Strings {
     listeningOn: (at) => '监听 $at',
     ended: (why) => '已结束：$why',
     didNotStart: (why) => '未能启动：$why',
-    notInBuild: '这个构建里没有内核',
+    notInBuild: '此构建不含内核',
     restarted: '应用回到前台后已重新启动',
     fetchLabel: '通过代理抓取',
     fetch: '抓取',
@@ -116,10 +116,10 @@ class Strings {
     notUrl: '不是网址',
     failed: (why) => '失败：$why',
     log: '日志',
-    nothingYet: '（还没有内容）',
+    nothingYet: '（暂无内容）',
     clear: '清空',
     copyReport: '复制报告',
     reportCopied: '报告已复制：其中不含密码和地址',
-    note: '不会开启 VPN。只有这个页面抓取的流量走隧道，并且只在应用处于前台时有效。',
+    note: '不会开启 VPN。仅本页面抓取的流量经隧道，且仅在应用处于前台时有效。',
   );
 }

@@ -11,13 +11,16 @@
 #   node in use and "direct" outside the tunnel; route.domestic keeps
 #   domestic addresses outside it, and [apps] whole applications.
 # - The lists (lists/*.txt beside this file) are not in this repository: each
-#   is a file of domain names, one a line, or the DOMAIN and DOMAIN-SUFFIX
-#   lines of a published rule list. Where two lists name the same site, the one
-#   written last wins.
+#   is a file of domain names, one a line, or a published rule list, whose
+#   networks (IP-CIDR lines) go the list's way too. Where two lists name the
+#   same site, the one written last wins.
 
 nodes = ["tsubasa://PASSWORD@main.example:15300?obfs=tls#main", "tsubasa://PASSWORD@main-2.example:15300?obfs=tls#main-2", "tsubasa://PASSWORD@media.example:15300?obfs=tls#media", "tsubasa://PASSWORD@[2001:db8::1]:15300?obfs=tls#media-v6", "tsubasa://PASSWORD@spare-a.example:15300?obfs=tls#spare-a", "tsubasa://PASSWORD@spare-b.example:15300?obfs=tls#spare-b"]
 active = "main"
 tun-addr = "10.9.0.2/24"
+
+[fec]
+enabled = true
 
 [lanes]
 globalmedia = "media"

@@ -1,0 +1,43 @@
+name: windows
+
+# yamabiko's adapter mode on Windows, end to end: it takes an administrator,
+# and a machine whose routes nobody is using.
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [master, main]
+    paths:
+      - "cmd/**"
+      - "internal/**"
+      - "go.mod"
+      - "tools/windows/**"
+      - ".github/workflows/windows.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  adapter:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: yamabiko, the exit, and wintun beside them
+        shell: pwsh
+        run: |
+          go build -o b/yamabiko.exe ./cmd/yamabiko
+          go build -o b/trialexit.exe ./mobile/trial/tool/trialexit
+          curl.exe -sSf -o wintun.zip https://www.wintun.net/builds/wintun-0.14.1.zip
+          if ((Get-FileHash wintun.zip).Hash -ne '07c256185d6ee3652e09fa55c0b673e2624b565e02c4b9091c79ca7d2f24ef51') { throw 'this is not wintun 0.14.1' }
+          Expand-Archive wintun.zip w
+          Copy-Item w/wintun/bin/amd64/wintun.dll b
+      - name: the adapter mode
+        shell: pwsh
+        run: ./tools/windows/e2e-yamabiko.ps1 b
+      - name: as a service
+        shell: pwsh
+        run: ./tools/windows/e2e-service.ps1 b

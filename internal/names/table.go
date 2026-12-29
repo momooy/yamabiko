@@ -267,6 +267,27 @@ func (t *table) reset() []change {
 	return out
 }
 
+// changed is what is to be done to the routes of was for those of is.
+func changed(was, is map[netip.Addr]*entry) (out []change) {
+	routed := func(m map[netip.Addr]*entry, a netip.Addr) int {
+		if e := m[a]; e != nil {
+			return e.routed
+		}
+		return routeNone
+	}
+	for a, e := range was {
+		if want := routed(is, a); want != e.routed {
+			out = append(out, change{a, want, e.routed})
+		}
+	}
+	for a, e := range is {
+		if was[a] == nil && e.routed != routeNone {
+			out = append(out, change{a, e.routed, routeNone})
+		}
+	}
+	return out
+}
+
 // routes counts the routes the table holds, by kind.
 func (t *table) routes() (tunnel, direct int) {
 	for _, e := range t.entries {

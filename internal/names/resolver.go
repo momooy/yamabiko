@@ -43,6 +43,7 @@ func (s Server) String() string {
 // answer has come; the first answer that is one to the question is returned.
 type Upstream struct {
 	Servers []Server
+	Current func() []Server // if set, what Servers is at the time
 	// Dial opens the socket to a server. A dialer bound to the physical
 	// interface keeps the question outside the tunnel; a plain one lets the
 	// system route it, which for an address abroad is through the tunnel.
@@ -54,6 +55,7 @@ type Upstream struct {
 	TLS    *tls.Config // tests: the roots an https server is checked against
 
 	keepFor, reopenGap, pingAfter time.Duration // tests; 0: the constants
+	opened                        func()        // tests: an opening has ended
 
 	ports   sync.Map // local port -> struct{}: the UDP sockets open just now
 	clients sync.Map // URL -> *httpsServer
@@ -122,7 +124,11 @@ var errNoServers = errors.New("names: no resolver configured")
 // Exchange sends msg and returns the first reply that answers it: one with the
 // same ID and the same question.
 func (r *Upstream) Exchange(ctx context.Context, msg []byte) ([]byte, error) {
-	if len(r.Servers) == 0 {
+	servers := r.Servers
+	if r.Current != nil {
+		servers = r.Current()
+	}
+	if len(servers) == 0 {
 		return nil, errNoServers
 	}
 	id, q, ok := parseQuery(msg)
@@ -135,7 +141,7 @@ func (r *Upstream) Exchange(ctx context.Context, msg []byte) ([]byte, error) {
 		resp []byte
 		err  error
 	}
-	results := make(chan result, len(r.Servers))
+	results := make(chan result, len(servers))
 	ask := func(server Server) {
 		resp, err := r.askOne(ctx, server, msg, id, q)
 		results <- result{resp, err}
@@ -151,8 +157,8 @@ func (r *Upstream) Exchange(ctx context.Context, msg []byte) ([]byte, error) {
 	for {
 		select {
 		case <-next.C:
-			if asked < len(r.Servers) {
-				go ask(r.Servers[asked])
+			if asked < len(servers) {
+				go ask(servers[asked])
 				asked++
 				pending++
 				next.Reset(stagger)
@@ -165,7 +171,7 @@ func (r *Upstream) Exchange(ctx context.Context, msg []byte) ([]byte, error) {
 			if firstErr == nil {
 				firstErr = res.err
 			}
-			if asked == len(r.Servers) && pending == 0 {
+			if asked == len(servers) && pending == 0 {
 				return nil, firstErr
 			}
 			if pending == 0 { // nobody left to wait for: ask the next now
@@ -325,6 +331,9 @@ func (r *Upstream) askHTTPS(ctx context.Context, server Server, msg []byte, id u
 // the start of a time the server is to be kept ready for.
 func (r *Upstream) open(h *httpsServer, url string, use bool) {
 	go func() {
+		if r.opened != nil {
+			defer r.opened()
+		}
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
 		if body, _, err := h.post(ctx, url, rootQuestion); err == nil && body != nil && use {

@@ -11,7 +11,6 @@ import (
 	"os"
 	"sort"
 	"strings"
-	"time"
 
 	"github.com/AFK-in-RL/tsubasa/conf"
 	"github.com/AFK-in-RL/yamabiko/internal/qr"
@@ -186,14 +185,14 @@ func writeCheckedConfig(cfgPath, text string) error {
 	if err != nil {
 		return fmt.Errorf("the config would be invalid: %w", err)
 	}
-	return writeFileAtomic(cfgPath, []byte(text), 0o600)
+	return conf.Replace(cfgPath, []byte(text), 0o600)
 }
 
 // socksLinks are the links a device on this network imports a key with:
 // socks5:// and http:// for each of this machine's LAN addresses, or none
 // when the proxy listens on loopback alone.
 func socksLinks(d *conf.Doc, name, key string) []string {
-	listen := strings.TrimSpace(d.Str("socks-listen", ""))
+	listen := proxyListen(d)
 	host, port, err := net.SplitHostPort(listen)
 	if listen == "" || err != nil {
 		return nil
@@ -299,31 +298,13 @@ func lanInterface(f net.Flags, hardwareAddr bool) bool {
 // changes -- a key added with -new-key or from the panel, one revoked, a
 // network allowed -- so that no restart is needed. Rules that do not apply
 // (a malformed key) leave those in force, and say why.
-func watchSocksAccess(ctx context.Context, cfgPath string, s *socks.Server, listen string) {
-	if cfgPath == "" {
-		return
-	}
-	stamp := func() (time.Time, int64) {
-		fi, err := os.Stat(cfgPath)
-		if err != nil {
-			return time.Time{}, -1
-		}
-		return fi.ModTime(), fi.Size()
-	}
-	lastT, lastN := stamp()
-	t := time.NewTicker(2 * time.Second)
-	defer t.Stop()
+func watchSocksAccess(ctx context.Context, changed <-chan struct{}, cfgPath string, s *socks.Server, listen string) {
 	for {
 		select {
 		case <-ctx.Done():
 			return
-		case <-t.C:
+		case <-changed:
 		}
-		mt, n := stamp()
-		if mt.Equal(lastT) && n == lastN {
-			continue
-		}
-		lastT, lastN = mt, n
 		d, err := conf.ParseFile(cfgPath)
 		if err != nil {
 			log.Printf("yamabiko: the config changed and does not read (%v): the SOCKS access rules stay", err)

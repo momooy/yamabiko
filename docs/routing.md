@@ -170,9 +170,10 @@ until a rule or a probe says otherwise. It has IPv4 networks only.
 yamabiko asks a resolver, through the tunnel, what a client inside the home
 country would be told. If the answer is an address that goes direct, the name
 is taken for domestic: it is asked of the domestic resolvers and reached
-outside the tunnel. Any other name stays inside. The finding holds for six
-hours, for the other names of the same site as well, and is kept across
-restarts.
+outside the tunnel. Any other name stays inside. That holds for the other
+names of the same site as well, and across restarts. After six hours another
+probe looks, and nobody waits for it unless the site was not asked for in
+more than a day.
 
 A site it gets wrong needs one rule. `[names]` has `auto = false` to turn the
 probe off, after which only rules decide about names. More on it is in the
@@ -201,6 +202,10 @@ A lane is a name for a choice of server, here `video` for the node called
 rest goes by `active`. Lanes need `nodes` (not `exits`) and the adapter. A
 lane whose server does not answer is closed: its connections fail, and do not
 leave by another server.
+
+In a network of your own machines a lane may be set to one of those that take the
+others' traffic out: `video = "attic.internal"`, or `"home>attic.internal"`, by way of
+another.
 
 ## By application
 
@@ -262,8 +267,12 @@ behind it.
 Rules there are read from the top and the first that matches wins. Here the
 most specific one does, so an order that was arranged with care can be let go.
 
-There are no made-up addresses (fake-ip): every address an application is told
-is one a resolver gave.
+There are no made-up addresses to live with (fake-ip): an address an application
+is told is one a resolver gave. Only a name that was not asked for in the last
+hour is answered before the resolver has: at once, for one second, with an
+address in 198.19.0.0/16 that stands for it. A connection to that begins by the
+name, and the server asks the same resolver where to; whoever asks next is told
+the real address. `at-once = false` in `[names]` has every name waited for.
 
 ## What it does not do
 

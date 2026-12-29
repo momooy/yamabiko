@@ -9,10 +9,10 @@ import (
 )
 
 // As much of the DNS wire format (RFC 1035) as the desk reads and writes: the
-// header, one question, and the address records of an answer. It never builds
-// a record of its own; what it sends an application is either a resolver's
-// message, forwarded, or a question handed back with a result code and no
-// answer.
+// header, one question, and the address records of an answer. What it sends an
+// application is a resolver's message, forwarded, or a question handed back
+// with a result code and no answer, or with one address: a machine's of our
+// own (hostReply), or a stand-in (stand.go).
 
 const (
 	typeA    = 1
@@ -180,6 +180,35 @@ func reply(query []byte, q question, rcode int) []byte {
 	binary.BigEndian.PutUint16(out[8:], 0)
 	binary.BigEndian.PutUint16(out[10:], 0)
 	return out
+}
+
+// hostTTL is how long an answer about a name of our own holds: a machine that
+// is given another address is found again within it.
+const hostTTL = 30
+
+// hostReply answers query with those of addrs that are of the type it asks for.
+func hostReply(query []byte, q question, addrs []netip.Addr) []byte {
+	out := reply(query, q, rcodeOK)
+	n := uint16(0)
+	for _, a := range addrs {
+		if q.Type == typeA && !a.Is4() || q.Type == typeAAAA && !a.Is6() || q.Type != typeA && q.Type != typeAAAA {
+			continue
+		}
+		out = appendAddr(out, q.Type, hostTTL, a)
+		n++
+	}
+	binary.BigEndian.PutUint16(out[6:], n)
+	return out
+}
+
+// appendAddr appends a, as a record of the name in the question.
+func appendAddr(msg []byte, typ uint16, ttl uint32, a netip.Addr) []byte {
+	msg = append(msg, 0xC0, dnsHeader)
+	msg = binary.BigEndian.AppendUint16(msg, typ)
+	msg = binary.BigEndian.AppendUint16(msg, classIN)
+	msg = binary.BigEndian.AppendUint32(msg, ttl)
+	msg = binary.BigEndian.AppendUint16(msg, uint16(len(a.AsSlice())))
+	return append(msg, a.AsSlice()...)
 }
 
 // buildQuery makes a query for name's type-typ records. With a valid subnet it

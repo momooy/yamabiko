@@ -1,6 +1,11 @@
 # Project-level configuration.
 cmake_minimum_required(VERSION 3.14)
+# The C++ runtime goes into the program and the plugins: a Windows on which
+# nothing has installed it has none, and the panel did not start there.
+set(CMAKE_POLICY_DEFAULT_CMP0091 NEW)
+cmake_policy(SET CMP0091 NEW)
 project(yamabiko_gui LANGUAGES CXX)
+set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 
 # The name of the executable created for the application. Change this to change
 # the on-disk name of your application.

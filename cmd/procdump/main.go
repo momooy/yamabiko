@@ -14,7 +14,7 @@ import (
 	"sort"
 	"strings"
 
-	"github.com/AFK-in-RL/yamabiko/internal/procmatch"
+	"github.com/AFK-in-RL/tsubasa/procmatch"
 )
 
 func main() {

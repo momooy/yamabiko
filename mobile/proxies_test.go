@@ -271,7 +271,8 @@ func TestCheckProxy(t *testing.T) {
 		"no password":                    {strings.Replace(good, "password = \"x\"\n", "", 1), "password"},
 		"not TOML":                       {good + "nonsense\n", "line 4"},
 		"unknown key":                    {good + "[obsf]\nenabled = true\n", "obsf"},
-		"look without a name":            {good + "look = \"quic\"\n", "look-name"},
+		"quic, any site":                 {good + "look = \"quic\"\n", ""},
+		"unknown look":                   {good + "look = \"ssh\"\n", "look"},
 		"exit without a port":            {strings.Replace(good, ":15300", "", 1), "exit"},
 		"nodes":                          {"nodes = [\"tsubasa://x@192.0.2.1:1#n\"]\nsocks-listen = \"127.0.0.1:7899\"\n", "nodes"},
 	} {
@@ -412,7 +413,7 @@ func TestOnDemandSaysAtOnceWhatIsWrongHere(t *testing.T) {
 		want   string
 	}{
 		"address taken": {"password = \"x\"\nexits = [\"e=192.0.2.1:1\"]\nsocks-listen = \"" + taken.Addr().String() + "\"\n", 1, "in use"},
-		"bad config":    {"password = \"x\"\nexits = [\"e=192.0.2.1:1\"]\nsocks-listen = \"127.0.0.1:0\"\nlook = \"quic\"\n", 1, "look"},
+		"bad config":    {"password = \"x\"\nexits = [\"e=192.0.2.1:1\"]\nsocks-listen = \"127.0.0.1:7899\"\nlook = \"ssh\"\n", 1, "look"},
 		"no idle time":  {"", 0, "idleSeconds"},
 	} {
 		x, _ := newProxy(t)

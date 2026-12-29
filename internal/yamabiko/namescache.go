@@ -14,17 +14,22 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"path/filepath"
 	"sort"
+	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
+	"github.com/AFK-in-RL/tsubasa/conf"
 	"github.com/AFK-in-RL/yamabiko/internal/names"
 )
 
-// What the names desk's probes found is kept across restarts, so that a
-// restart (to change settings, or to move to another node) does not send every
-// site back to waiting for a probe. It names the sites the user has visited,
+// What the names desk's probes found, and the answers it keeps, are kept
+// across restarts, so that a restart (to change settings, or of the machine)
+// does not send every name back to waiting. It names the sites the user has visited,
 // so it is kept encrypted: AES-256-GCM, under a key the operating system
 // guards for this user alone (DPAPI on Windows; on Linux a file only root can
 // read, as yamabiko runs as root there).
@@ -36,6 +41,7 @@ type cacheFile struct {
 	// probed, the network asked for, and the addresses that go direct. A
 	// cache made under others is not used.
 	Fingerprint string       `json:"fingerprint"`
+	Exits       string       `json:"exits"` // where the answers were asked from (exitsOf): of use from there alone
 	Saved       time.Time    `json:"saved"`
 	Memory      names.Memory `json:"memory"`
 }
@@ -166,8 +172,61 @@ func openCache(key, sealed []byte) ([]byte, error) {
 // namesCache keeps a desk's findings in a file.
 type namesCache struct {
 	data, keyPath string
+	mu            sync.Mutex // of the next, which another configuration changes
 	fingerprint   string
-	saved         uint64 // what Remember said at the last save
+	exits         atomic.Pointer[func() string] // cacheFile.Exits as it is now
+	saved         uint64                        // what Remember said at the last save
+}
+
+// from says where the desk's answers are asked from.
+func (c *namesCache) from(exits func() string) {
+	if c != nil {
+		c.exits.Store(&exits)
+	}
+}
+
+// of says what the findings depend on from now on.
+func (c *namesCache) of(fingerprint string) {
+	if c != nil {
+		c.mu.Lock()
+		c.fingerprint = fingerprint
+		c.mu.Unlock()
+	}
+}
+
+func (c *namesCache) where() string {
+	if exits := c.exits.Load(); exits != nil {
+		return (*exits)()
+	}
+	return ""
+}
+
+// startExits is exitsOf as a run of d begins.
+func startExits(d *conf.Doc, exits []string) string {
+	lanes, _ := lanesFromDoc(d)
+	at := map[string]string{}
+	maps.Copy(at, lanes)
+	if nodes, err := nodesFromDoc(d); err == nil && len(nodes) > 0 {
+		n, _ := pickNode(nodes, configActive(d))
+		exits = []string{n.Name}
+	}
+	if start := strings.TrimSpace(d.Str("active", "")); goesInside(start) {
+		exits = []string{start}
+	}
+	if len(exits) > 0 {
+		at[defaultLane] = exits[0]
+	}
+	return exitsOf(at)
+}
+
+// exitsOf says which exit each lane is set to, the default one's under "".
+func exitsOf(lanes map[string]string) string {
+	var out []string
+	for lane, exit := range lanes {
+		out = append(out, lane+"="+exit)
+	}
+	sort.Strings(out)
+	return strings.Join(out, "\n")
 }
 
 // load gives the desk what the file holds, if it was made under the same
@@ -195,6 +254,9 @@ func (c *namesCache) load(desk *names.Desk) (int, error) {
 	if f.Fingerprint != c.fingerprint {
 		return 0, errors.New("made under other probe settings or other direct networks; not used")
 	}
+	if f.Exits != c.where() {
+		f.Memory.Answers = nil
+	}
 	n := desk.Recall(f.Memory)
 	_, c.saved = desk.Remember()
 	return n, nil
@@ -207,7 +269,10 @@ func (c *namesCache) save(desk *names.Desk, force bool) error {
 	if !force && learned == c.saved {
 		return nil
 	}
-	plain, err := json.Marshal(cacheFile{Fingerprint: c.fingerprint, Saved: time.Now().UTC(), Memory: m})
+	c.mu.Lock()
+	of := c.fingerprint
+	c.mu.Unlock()
+	plain, err := json.Marshal(cacheFile{Fingerprint: of, Exits: c.where(), Saved: time.Now().UTC(), Memory: m})
 	if err != nil {
 		return err
 	}

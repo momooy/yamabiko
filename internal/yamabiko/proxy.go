@@ -77,7 +77,7 @@ func CheckProxy(config []byte) error {
 	if err != nil {
 		return err
 	}
-	if strings.TrimSpace(doc.Str("socks-listen", "")) == "" {
+	if proxyListen(doc) == "" {
 		return errNoSocksListen
 	}
 	return validateYamabikoDoc(doc)
@@ -101,7 +101,7 @@ func RunProxyWith(ctx context.Context, config []byte, opt ProxyOptions, ready fu
 	if err != nil {
 		return err
 	}
-	listen := strings.TrimSpace(doc.Str("socks-listen", ""))
+	listen := proxyListen(doc)
 	if listen == "" {
 		return errNoSocksListen
 	}
@@ -161,4 +161,14 @@ func (opt ProxyOptions) logf() func(string, ...any) {
 		return opt.Logf
 	}
 	return log.Printf
+}
+
+// proxyListen is where yamabiko listens as a proxy, and empty when it is a
+// network adapter. mode says which of the two it is, and what is set for the
+// other waits; without it an address in socks-listen makes a proxy.
+func proxyListen(d *conf.Doc) string {
+	if d.Str("mode", "") == "adapter" {
+		return ""
+	}
+	return strings.TrimSpace(d.Str("socks-listen", ""))
 }

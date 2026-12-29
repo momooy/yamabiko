@@ -5,15 +5,16 @@
 // is made and revoked here without a restart (GET, POST and DELETE
 // /socks/keys, GET /socks/qr).
 
-import 'dart:async';
 import 'dart:io';
 
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter/services.dart';
 
+import 'editing.dart';
 import 'l10n.dart';
 import 'rail.dart';
 import 'theme.dart';
+import 'follow.dart';
 
 /// One device's key: its name, and the links that carry the key, one for each
 /// address of this machine and each of the two protocols.
@@ -28,7 +29,8 @@ class DeviceKeys {
   /// Where the SOCKS5 entry listens; empty when there is none.
   final String listen;
   final List<DeviceKey> keys;
-  const DeviceKeys(this.listen, this.keys);
+  final String? since; // the answer's mark
+  const DeviceKeys(this.listen, this.keys, [this.since]);
 
   factory DeviceKeys.fromJson(Map<String, dynamic> j) => DeviceKeys(
         '${j['listen'] ?? ''}'.trim(),
@@ -37,6 +39,7 @@ class DeviceKeys {
             DeviceKey('${(k as Map)['name'] ?? ''}',
                 ((k['links'] as List?) ?? const []).map((e) => '$e').toList())
         ],
+        j['since'] as String?,
       );
 
   bool get hasEntry => listen.isNotEmpty;
@@ -85,7 +88,7 @@ String coverKey(String key) =>
 final _nameOk = RegExp(r'^[A-Za-z0-9_-]{1,64}$');
 
 class DevicesView extends StatefulWidget {
-  final Future<DeviceKeys> Function() load;
+  final Future<DeviceKeys> Function([String? since]) load;
   final Future<DeviceKeys> Function(String name) add;
   final Future<DeviceKeys> Function(String name) revoke;
 
@@ -102,11 +105,10 @@ class DevicesView extends StatefulWidget {
   State<DevicesView> createState() => _DevicesViewState();
 }
 
-class _DevicesViewState extends State<DevicesView> {
+class _DevicesViewState extends State<DevicesView> with Follow {
   DeviceKeys? _keys;
   String? _error;
-  Timer? _timer;
-  bool _polling = false, _busy = false;
+  bool _busy = false;
 
   final _name = TextEditingController();
   String? _note;
@@ -123,16 +125,7 @@ class _DevicesViewState extends State<DevicesView> {
   final _codes = <String, Future<Uint8List>>{};
 
   @override
-  void initState() {
-    super.initState();
-    _poll();
-    // Keys are also made on the command line, and addresses change.
-    _timer = Timer.periodic(const Duration(seconds: 5), (_) => _poll());
-  }
-
-  @override
   void dispose() {
-    _timer?.cancel();
     _name.dispose();
     super.dispose();
   }
@@ -145,16 +138,17 @@ class _DevicesViewState extends State<DevicesView> {
     if (open != null && _link >= open.links.length) _link = 0;
   }
 
-  Future<void> _poll() async {
-    if (_polling || _busy) return;
-    _polling = true;
+  // Keys are also made on the command line, and addresses change.
+  @override
+  Future<String?> ask(String? since) async {
     try {
-      final k = await widget.load();
-      if (mounted && !_busy) setState(() => _take(k));
+      final k = await widget.load(since);
+      if (!mounted || _busy) return null;
+      setState(() => _take(k));
+      return k.since ?? '';
     } catch (e) {
       if (mounted) setState(() => _error = '$e');
-    } finally {
-      _polling = false;
+      return null;
     }
   }
 
@@ -180,7 +174,7 @@ class _DevicesViewState extends State<DevicesView> {
         _open = name;
         _link = 0;
         _plain = false;
-        _note = tr('A key for {name} is made, and in effect.', {'name': name});
+        _note = tr('The key for {name} is ready to use.', {'name': name});
         _noteOk = true;
       });
     } catch (e) {
@@ -266,7 +260,7 @@ class _DevicesViewState extends State<DevicesView> {
     final k = _keys;
     final soft = TextStyle(fontSize: 12, color: context.inkSoft);
     return ListView(
-      padding: const EdgeInsets.fromLTRB(28, 0, 28, 28),
+      padding: EdgeInsets.fromLTRB(context.side, 0, context.side, 28),
       children: [
         BarHeading(tr('Devices'),
             trailing: Text(
@@ -309,11 +303,11 @@ class _DevicesViewState extends State<DevicesView> {
         BarHeading(tr('A key for a device')),
         Row(children: [
           Expanded(
-            child: TextField(
+            child: Field(
               key: const ValueKey('device-name'),
               controller: _name,
               enabled: k != null,
-              onSubmitted: (_) => _make(),
+              onFieldSubmitted: (_) => _make(),
               decoration: InputDecoration(
                   isDense: true, hintText: tr('phone, tv, laptop …')),
             ),
@@ -424,9 +418,9 @@ class _DevicesViewState extends State<DevicesView> {
         decoration:
             BoxDecoration(border: Border(top: BorderSide(color: context.rule))),
         child: Text(
-            tr('There is no address to give this device yet: the entry is '
-                'not one other devices reach, or this machine is on no '
-                'private network now.'),
+            tr('There is no address to give this device yet: other devices '
+                'cannot reach the entry, or this machine is not on a private '
+                'network now.'),
             key: const ValueKey('device-no-links'),
             style: soft),
       );
@@ -517,7 +511,7 @@ class _DevicesViewState extends State<DevicesView> {
                           ? Icons.visibility_off_outlined
                           : Icons.visibility_outlined,
                       size: 16),
-                  label: Text(_plain ? tr('Cover the key') : tr('Show'))),
+                  label: Text(_plain ? tr('Hide the key') : tr('Show'))),
             ]),
             const SizedBox(height: 8),
             Text(
@@ -540,11 +534,7 @@ class _DevicesViewState extends State<DevicesView> {
           Expanded(
             child: SelectableText(value,
                 key: valueKey,
-                style: TextStyle(
-                    fontSize: 13,
-                    fontFamily: 'Consolas',
-                    fontFamilyFallback: const ['Menlo', 'monospace'],
-                    color: context.ink)),
+                style: mono.copyWith(fontSize: 13, color: context.ink)),
           ),
         ]),
       );

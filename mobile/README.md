@@ -20,23 +20,18 @@ tunnel is what the trial's own screen fetches.
   rate, the log, and a report to paste into an issue.
 - `trial/packages/yamabiko_core/` is the method channel between the two.
 
-Beside the trial, and **written and compiled but not run**: `tunnel.go` and
-`vpn/` are yamabiko as the system's VPN service on iOS, so that every
-application's traffic goes through the tunnel and goes on in the background.
-The Go side is tested here; the application and its extension are compiled
-by the continuous build and have run on no phone. See
-[vpn/README.md](vpn/README.md).
+Beside the trial, `tunnel.go` and `vpn/` are yamabiko as the system's VPN
+service on iOS, so that every application's traffic goes through the tunnel
+and goes on in the background. The Go side is tested here; the application
+and its extension are compiled by the continuous build, and are **in use on one
+phone**. See [vpn/README.md](vpn/README.md).
 
 ## Building
 
 Building for iOS needs macOS with Xcode; the Go framework is not kept in the
 repository.
 
-    go install golang.org/x/mobile/cmd/gomobile@latest
-    go install golang.org/x/mobile/cmd/gobind@latest
-    go get golang.org/x/mobile/bind@latest
-    gomobile init
-    gomobile bind -target=ios -iosversion=15.0 -o Yamabiko.xcframework ./mobile
+    sh mobile/bind.sh     # Yamabiko.xcframework
 
     mkdir -p mobile/trial/packages/yamabiko_core/ios/yamabiko_core/Frameworks
     cp -R Yamabiko.xcframework mobile/trial/packages/yamabiko_core/ios/yamabiko_core/Frameworks/
@@ -49,16 +44,11 @@ unsigned application as artifacts.
 
 ## What is checked, and where
 
-Without a Mac, on any machine with Go and Flutter:
-
-    go test ./mobile                      # the calls the application makes, against an exit in the test
-    cd mobile/trial && flutter analyze && flutter test
-
-The second runs the screen against a core the tests play: starting and
-stopping, a start that is refused, a proxy that ends by itself, coming back
-from the background, the report, and the layout on seven screens from a
-4-inch phone to a tablet on its side, at two text sizes and in both
-languages. `test/shots_test.dart` writes pictures of those, to look at.
+Without a Mac: the calls the application makes, against an exit; and its screen
+against a core that is played: starting and stopping, a start that is refused,
+a proxy that ends by itself, coming back from the background, the report, and
+the layout on seven screens from a 4-inch phone to a tablet on its side, at two
+text sizes and in both languages.
 
 On a Mac, CI's `ios` job builds the framework, runs the application on a
 simulator against an exit on the same machine (`tool/trialexit`: a tunnel
@@ -91,11 +81,12 @@ identity that the phone trusts. Two ordinary ways:
   signs with that membership's key and sends the build to TestFlight. That job
   is not written yet; it needs the account first.
 
-CI's `ios` job builds the application for every commit, not signed
-(`yamabiko-trial-unsigned.ipa`, kept with the run). It is for the holder of
-such an identity to sign; unsigned, a phone does not install it. The release
-page carried it once and no longer does: the VPN application's package took
-its place there (see [vpn/README.md](vpn/README.md)).
+CI's `ios` job builds the application when something in `mobile/` changes, or
+when asked to, not signed (`yamabiko-trial-unsigned.ipa`, kept with the run).
+It is for the holder of such an identity to sign; unsigned, a phone does not
+install it. The release page carried it once and no longer does: the VPN
+application's package took its place there (see
+[vpn/README.md](vpn/README.md)).
 
 ## The configuration
 

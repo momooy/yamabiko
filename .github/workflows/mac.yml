@@ -30,11 +30,9 @@ jobs:
     # framework, and the trial application (mobile/trial) built around it.
     # Nothing is signed here, so no Apple account is needed: the artifact is
     # an unsigned application, for the owner of a developer identity to sign.
-    #
-    # Until it has passed once it does not fail the build. Take
-    # continue-on-error out when it has.
     runs-on: macos-latest
-    continue-on-error: true
+    env:
+      VERSION: ${{ inputs.version }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
@@ -42,16 +40,10 @@ jobs:
           go-version-file: go.mod
       - name: the framework
         run: |
-          go install golang.org/x/mobile/cmd/gomobile@latest
-          go install golang.org/x/mobile/cmd/gobind@latest
-          go get golang.org/x/mobile/bind@latest
-          "$(go env GOPATH)/bin/gomobile" init
-          "$(go env GOPATH)/bin/gomobile" bind -target=ios -iosversion=15.0 -o Yamabiko.xcframework ./mobile
+          pkg=github.com/AFK-in-RL/tsubasa/internal/version # or in yamabiko's own tree
+          go list "$pkg" > /dev/null 2>&1 || pkg=github.com/AFK-in-RL/tsubasa/version
+          sh mobile/bind.sh ${VERSION:+-ldflags "-X $pkg.Version=$VERSION"}
           du -sh Yamabiko.xcframework
-          # go get has moved this checkout's go.mod to the versions x/mobile
-          # asks for, and go.sum has no sums for them: what is built after
-          # this step is built from the two files as committed.
-          git checkout -- go.mod go.sum
       - uses: actions/upload-artifact@v4
         with:
           name: Yamabiko.xcframework
@@ -71,6 +63,7 @@ jobs:
           flutter pub get
       - name: the trial application on a simulator, against an exit on this machine
         working-directory: mobile/trial
+        timeout-minutes: 30 # sixteen when all is well; it has hung there, and the packages are made after it
         run: |
           # The application as installed, core and all: it starts the core,
           # fetches a page through the tunnel and stops. A simulator shares
@@ -129,47 +122,53 @@ jobs:
           go build -o "$RUNNER_TEMP/mac/yamabiko" ./cmd/yamabiko
           go build -o "$RUNNER_TEMP/mac/trialexit" ./mobile/trial/tool/trialexit
           sudo sh tools/macos/e2e-yamabiko.sh "$RUNNER_TEMP/mac"
-      # yamabiko as a VPN (mobile/vpn): the application and its packet tunnel
-      # extension, compiled for a phone and not signed. This is all a build
-      # machine can do with them: a simulator has no VPN services, and a
-      # phone takes a signed build alone.
+      - name: yamabiko as a service of the Mac
+        if: ${{ !cancelled() }}
+        run: sudo sh tools/macos/e2e-service.sh "$RUNNER_TEMP/mac"
+      # yamabiko as a VPN (mobile/vpn), the desktop's panel in an application. A
+      # simulator has no VPN: the tunnel runs in the application there, and it is
+      # gone through as a finger would, against an exit on this machine.
+      - name: the VPN application, gone through in a simulator
+        if: ${{ !cancelled() }}
+        timeout-minutes: 25
+        run: |
+          brew install xcodegen ldid
+          mkdir -p mobile/vpn/Frameworks
+          cp -R Yamabiko.xcframework mobile/vpn/Frameworks/
+          sh mobile/vpn/panel.sh debug
+          go build -o "$RUNNER_TEMP/vpnexit" ./mobile/trial/tool/trialexit
+          "$RUNNER_TEMP/vpnexit" -listen 127.0.0.1:15301 -password only-for-this-run > "$RUNNER_TEMP/vpnexit.log" 2>&1 &
+          trap "kill $! 2> /dev/null" EXIT
+          cd mobile/vpn
+          xcodegen generate
+          UDID=$(xcrun simctl list devices available | grep -m1 'iPhone' | grep -oE '[0-9A-F]{8}-[0-9A-F-]{27}')
+          went=0
+          TEST_RUNNER_LINK="tsubasa://only-for-this-run@127.0.0.1:15301#here" \
+            xcodebuild test -project YamabikoVPN.xcodeproj -scheme Look -destination "platform=iOS Simulator,id=$UDID" \
+            -parallel-testing-enabled NO -derivedDataPath build/look -resultBundlePath look.xcresult \
+            CODE_SIGN_IDENTITY=- CODE_SIGNING_REQUIRED=NO > look.log 2>&1 || went=$?
+          grep -E "error:|passed|failed" look.log | cut -c1-600 | head -30
+          xcrun xcresulttool export attachments --path look.xcresult --output-path "$RUNNER_TEMP/look" || true
+          exit $went
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
+        with:
+          name: vpn-on-simulator
+          path: ${{ runner.temp }}/look
+      # And with its packet tunnel extension, compiled for a phone and not
+      # signed: a phone takes a signed build alone.
       - name: the VPN application and its tunnel extension, compiled
         if: ${{ !cancelled() }}
         working-directory: mobile/vpn
         run: |
-          brew install xcodegen ldid
-          mkdir -p Frameworks
-          cp -R ../../Yamabiko.xcframework Frameworks/
+          sh panel.sh release
           xcodegen generate
           xcodebuild -project YamabikoVPN.xcodeproj -scheme YamabikoVPN -configuration Release \
             -sdk iphoneos -destination 'generic/platform=iOS' -derivedDataPath build \
             CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" build
-          # The application with its extension inside, as built: for the
-          # holder of a developer identity to sign.
-          #
-          # Built with signing off, neither binary carries the entitlements
-          # its target declares: they are put in only when a build is signed.
-          # That leaves the package unusable even where no Apple signature is
-          # asked for -- TrollStore, which keeps whatever entitlements a
-          # binary carries, installs it and the system then refuses to make
-          # the VPN, neither side holding packet-tunnel-provider. So the
-          # declared entitlements are fakesigned in with ldid before packing.
-          # A holder of a developer identity signing the package afterwards
-          # signs over them with their own, as before.
-          APP=build/Build/Products/Release-iphoneos/YamabikoVPN.app
-          test -d "$APP/PlugIns/YamabikoTunnel.appex"
-          mkdir Payload
-          cp -R "$APP" Payload/
-          ldid -SApp/App.entitlements Payload/YamabikoVPN.app/YamabikoVPN
-          ldid -STunnel/Tunnel.entitlements \
-            Payload/YamabikoVPN.app/PlugIns/YamabikoTunnel.appex/YamabikoTunnel
-          # The package is worth nothing if either side lost them again.
-          for bin in Payload/YamabikoVPN.app/YamabikoVPN \
-                     Payload/YamabikoVPN.app/PlugIns/YamabikoTunnel.appex/YamabikoTunnel; do
-            ldid -e "$bin" | grep -q packet-tunnel-provider
-          done
-          zip -qr yamabiko-vpn-unsigned.ipa Payload
-          ls -la yamabiko-vpn-unsigned.ipa
+          # Where it was set it ends with a zero; the build's flags, which are in there too, do not.
+          LC_ALL=C tr '\0' '\n' < build/Build/Products/Release-iphoneos/YamabikoVPN.app/YamabikoVPN | grep -qa "$VERSION\$"
+          sh pack.sh build/Build/Products/Release-iphoneos/YamabikoVPN.app yamabiko-vpn-unsigned.ipa
       - uses: actions/upload-artifact@v4
         if: ${{ !cancelled() }}
         with:

@@ -49,12 +49,6 @@ func NewKey() (string, error) {
 	return keyPrefix + keyEnc.EncodeToString(b[:]), nil
 }
 
-// ValidKey says what is wrong with s as a key, or nil.
-func ValidKey(s string) error {
-	_, err := keySum(s)
-	return err
-}
-
 // keySum reads a key, forgiving case and the look-alikes, and gives the
 // SHA-256 of its random part: what the proxy keeps and compares.
 func keySum(s string) (sum [sha256.Size]byte, err error) {

@@ -16,6 +16,9 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
   private let adapter = Adapter()
   private var watch: DispatchSourceTimer?
   private var reading = false
+  private let settings = DispatchQueue(label: "yamabiko.settings")
+  private var given = false  // the adapter has its first settings
+  private var later: Wanted?  // what the core wanted it to have before it had those
 
   override func startTunnel(
     options: [String: NSObject]?, completionHandler: @escaping (Error?) -> Void
@@ -28,19 +31,13 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
       completionHandler(problem("the VPN configuration carries no yamabiko configuration"))
       return
     }
-    MobileSetMemoryLimit(Shared.memoryLimitMB)
-    // The keys the application derived: deriving one here would take 64 MiB,
-    // more than this process is allowed.
-    if let keys = conf[Shared.keysKey] as? String, !keys.isEmpty {
-      var error: NSError?
-      if !MobilePrimeKeys(keys, &error) {
-        log.error("the keys from the application were not taken: \(error?.localizedDescription ?? "?", privacy: .public)")
-      }
-    }
+    MobileSetMemoryLimit(memoryLimit())
+    take(keys: conf[Shared.keysKey] as? String ?? "")
     adapter.flow = packetFlow
+    adapter.change = { [weak self] json in self?.change(json) }
     let state = stateDirectory()
 
-    // StartTunnel waits for the tunnel to come up, twenty seconds at most.
+    // StartTunnel waits a few seconds for the exit, and is up without it then.
     DispatchQueue.global(qos: .userInitiated).async {
       var error: NSError?
       let settings = MobileStartTunnel(config, state, self.adapter, &error)
@@ -63,6 +60,11 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         self.read()
         self.watchCore()
         completionHandler(nil)
+        self.settings.async {
+          self.given = true
+          if let later = self.later { self.applyLater(later) }
+          self.later = nil
+        }
       }
     }
   }
@@ -70,6 +72,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
   override func stopTunnel(
     with reason: NEProviderStopReason, completionHandler: @escaping () -> Void
   ) {
+    log.notice("stopped, for reason \(reason.rawValue, privacy: .public)")
     reading = false
     watch?.cancel()
     watch = nil
@@ -79,27 +82,48 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     }
   }
 
-  /// The application's questions: about the tunnel, through the core's
-  /// control plane in this process (no port is opened), and for the log.
+  /// The application's questions, through the core's control plane in this process (no
+  /// port is opened). One that waits for news has a thread to itself while it does.
   override func handleAppMessage(_ messageData: Data, completionHandler: ((Data?) -> Void)?) {
-    guard let request = try? JSONDecoder().decode(TunnelRequest.self, from: messageData) else {
+    guard let request = TunnelRequest(messageData) else {
       completionHandler?(nil)
       return
     }
     DispatchQueue.global(qos: .userInitiated).async {
-      switch request.op {
-      case "control":
-        completionHandler?(
-          MobileTunnelControl(request.method, request.target, request.body).data(using: .utf8))
-      case "logs":
-        completionHandler?(MobileLogs().data(using: .utf8))
-      default:
-        completionHandler?(nil)
-      }
+      self.take(keys: request.keys)
+      let answer = MobileTunnelControl(request.method, request.target, request.body)
+      completionHandler?(
+        TunnelAnswer(status: answer?.status ?? 500, body: answer?.body ?? Data()).data)
+    }
+  }
+
+  /// Takes the keys that the application derived: deriving one here would take 64 MiB, more
+  /// than this process is allowed.
+  private func take(keys: String) {
+    var error: NSError?
+    if !keys.isEmpty, !MobilePrimeKeys(keys, &error) {
+      log.error("the keys from the application were not taken: \(error?.localizedDescription ?? "?", privacy: .public)")
     }
   }
 
   // MARK: the adapter's settings
+
+  /// What the adapter is to have from now on: an exit was chosen where there was
+  /// none, or without one the machines of the network are others.
+  private func change(_ json: String) {
+    guard let wanted = Wanted(json: json) else { return }
+    settings.async {
+      if self.given { self.applyLater(wanted) } else { self.later = wanted }
+    }
+  }
+
+  private func applyLater(_ wanted: Wanted) {
+    apply(wanted, outside: wanted.outside) { error in
+      if let error {
+        self.log.error("the system did not take the adapter's new settings: \(error.localizedDescription, privacy: .public)")
+      }
+    }
+  }
 
   /// Gives the adapter its address, routes and resolvers. The networks to
   /// keep outside are the servers and, unless the configuration sends
@@ -112,7 +136,8 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     let settings = NEPacketTunnelNetworkSettings(tunnelRemoteAddress: remote)
 
     let v4 = NEIPv4Settings(addresses: [wanted.address], subnetMasks: [mask(wanted.prefix)])
-    v4.includedRoutes = [NEIPv4Route.default()]
+    // Without an exit only what is for the other machines comes in.
+    v4.includedRoutes = wanted.inside.map { $0.compactMap(route) } ?? [NEIPv4Route.default()]
     v4.excludedRoutes = outside.compactMap(route)
     settings.ipv4Settings = v4
 
@@ -129,7 +154,10 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     }
     if !wanted.dns.isEmpty {
       let dns = NEDNSSettings(servers: wanted.dns)
-      dns.matchDomains = [""]  // every name is asked of these, by way of the adapter
+      // Every name is asked of these, by way of the adapter; without an exit
+      // the names of the other machines, "nas" as well as "nas.internal".
+      dns.matchDomains = wanted.names ?? [""]
+      dns.searchDomains = wanted.names
       settings.dnsSettings = dns
     }
     settings.mtu = NSNumber(value: wanted.mtu)
@@ -190,6 +218,16 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
 
   // MARK: small things
 
+  /// What the Go runtime is told to keep within, in megabytes. The system ends
+  /// this process the moment it passes its allowance, 50 MB on the versions
+  /// known, and leaves no report of it: to the person the VPN has turned itself
+  /// off. So the core gets what is left of that now, less what it goes over its
+  /// limit by for a moment (2 MB) and what the rest of the process grows by.
+  private func memoryLimit() -> Int {
+    let left = Int(os_proc_available_memory()) >> 20  // zero where the system does not say
+    return left == 0 ? 34 : max(left - 4, 16)
+  }
+
   /// Where the core keeps what its probes found, between runs.
   private func stateDirectory() -> String {
     guard
@@ -221,6 +259,8 @@ private struct Wanted: Decodable {
   let ipv6: Bool
   let address6: String?
   let prefix6: Int?
+  let inside: [String]?
+  let names: [String]?
 
   init?(json: String) {
     guard let data = json.data(using: .utf8),
@@ -233,6 +273,11 @@ private struct Wanted: Decodable {
 /// The adapter, as the core writes to it.
 private final class Adapter: NSObject, MobilePacketFlowProtocol {
   weak var flow: NEPacketTunnelFlow?
+  var change: ((String) -> Void)?
+
+  func changeSettings(_ settings: String?) {
+    if let settings { change?(settings) }
+  }
 
   func writePacket(_ packet: Data?) {
     guard let packet, !packet.isEmpty, let flow else { return }

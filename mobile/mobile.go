@@ -18,6 +18,7 @@ import (
 	"sync"
 
 	"github.com/AFK-in-RL/tsubasa/version"
+	"github.com/AFK-in-RL/yamabiko/internal/yamabiko"
 )
 
 // single is the proxy of the package's own calls. What it says goes to the
@@ -56,35 +57,24 @@ func LastError() string { return single.LastError() }
 // correction's arithmetic on this processor.
 func Version() string { return version.String("yamabiko") }
 
-// logs keeps the last of what the client logged, for an application that has
-// no terminal to show it on.
-var logs struct {
+func init() { log.SetOutput(yamabiko.Log) }
+
+// read is the last of the lines that Logs has returned.
+var read struct {
 	sync.Mutex
-	lines []string
+	last uint64
 }
 
-const keepLines = 500
-
-type logSink struct{}
-
-func (logSink) Write(p []byte) (int, error) {
-	logs.Lock()
-	logs.lines = append(logs.lines, strings.TrimRight(string(p), "\n"))
-	if over := len(logs.lines) - keepLines; over > 0 {
-		logs.lines = append(logs.lines[:0], logs.lines[over:]...)
-	}
-	logs.Unlock()
-	return len(p), nil
-}
-
-func init() { log.SetOutput(logSink{}) }
-
-// Logs returns what the client has logged since the last call, a line each,
-// and forgets it; the last 500 lines are kept between calls.
+// Logs returns what the client has logged since the last call, a line each, of the last thousand
+// lines at most: for an application that has no terminal to show it on.
 func Logs() string {
-	logs.Lock()
-	defer logs.Unlock()
-	out := strings.Join(logs.lines, "\n")
-	logs.lines = logs.lines[:0]
-	return out
+	read.Lock()
+	defer read.Unlock()
+	lines, last := yamabiko.Log.After(read.last)
+	read.last = last
+	out := make([]string, len(lines))
+	for i, l := range lines {
+		out[i] = l.Text
+	}
+	return strings.Join(out, "\n")
 }

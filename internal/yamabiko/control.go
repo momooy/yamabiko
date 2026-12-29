@@ -5,15 +5,14 @@ package yamabiko
 import (
 	"bytes"
 	"context"
-	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"log"
+	"maps"
 	"net"
 	"net/http"
-	"net/url"
 	"os"
 	"slices"
 	"strconv"
@@ -21,18 +20,18 @@ import (
 	"sync"
 	"time"
 
+	"github.com/AFK-in-RL/tsubasa/anew"
 	"github.com/AFK-in-RL/tsubasa/conf"
 	"github.com/AFK-in-RL/tsubasa/link"
+	"github.com/AFK-in-RL/tsubasa/local"
 	"github.com/AFK-in-RL/tsubasa/metrics"
+	"github.com/AFK-in-RL/tsubasa/news"
+	"github.com/AFK-in-RL/tsubasa/procmatch"
 	"github.com/AFK-in-RL/tsubasa/relay"
-	"github.com/AFK-in-RL/tsubasa/streamconn"
+	"github.com/AFK-in-RL/tsubasa/subscribe"
 	"github.com/AFK-in-RL/tsubasa/version"
-	"github.com/AFK-in-RL/yamabiko/internal/appengine"
 	"github.com/AFK-in-RL/yamabiko/internal/names"
-	"github.com/AFK-in-RL/yamabiko/internal/netstack"
-	"github.com/AFK-in-RL/yamabiko/internal/procmatch"
 	"github.com/AFK-in-RL/yamabiko/internal/qr"
-	"github.com/AFK-in-RL/yamabiko/internal/subscribe"
 )
 
 // nodeStat is one node's probe result (GET /nodes).
@@ -58,7 +57,8 @@ type connView struct {
 //
 //	GET  /            -> JSON status (active exit, exits, path stats)
 //	GET  /status      -> same
-//	POST /switch?exit=NAME -> seamlessly switch the exit, returns new status
+//	POST /switch?exit=NAME -> seamlessly switch the exit, returns new status; without a
+//	                    name, where the config has no exit of its own, begin anew by none (202)
 //	GET  /metrics     -> Prometheus text
 //	GET  /healthz     -> "ok"
 //
@@ -96,10 +96,10 @@ func checkTargets(d *conf.Doc) (targets []subscribe.Node, valid []bool, err erro
 		name, addr = strings.TrimSpace(name), strings.TrimSpace(addr)
 		targets = append(targets, subscribe.Node{
 			Name: name, Server: addr,
-			Transport:  d.Str("transport", yamabikoTransportUDP),
+			Transport:  configTransport(d),
 			Obfs:       d.Bool("obfs.enabled", false),
-			ObfsPrefix: d.Str("obfs.prefix", "none"),
-			SNI:        exitSNI(d),
+			ObfsPrefix: d.Str("obfs.prefix", ""),
+			SNI:        configLookName(d),
 			Look:       configLook(d),
 		})
 		valid = append(valid, ok && name != "" && addr != "")
@@ -108,14 +108,21 @@ func checkTargets(d *conf.Doc) (targets []subscribe.Node, valid []bool, err erro
 }
 
 // pathsJSON is the status entry for a session with several paths: for each,
-// whether this end sends the session's traffic on it, and the loss and round
+// whether this end sends the session's traffic on it and the other end does
+// (active_in), what each of those ways loses (loss, loss_in), and the round
 // trip it has measured there. loss is absent until there is a figure.
 func pathsJSON(paths []link.PathStat) []map[string]any {
 	out := make([]map[string]any, len(paths))
 	for i, p := range paths {
-		e := map[string]any{"id": p.ID, "active": p.Active, "dead": p.Dead, "rtt_ms": p.MinRTT.Milliseconds(), "sent": p.Sent, "received": p.Recv}
+		e := map[string]any{"id": p.ID, "active": p.CarriesOut(), "dead": p.Dead, "rtt_ms": p.MinRTT.Milliseconds(), "sent": p.Sent, "received": p.Recv}
 		if p.Known {
 			e["loss"] = p.Loss
+		}
+		if p.InKnown {
+			e["loss_in"] = p.LossIn
+		}
+		if p.CarriesIn() {
+			e["active_in"] = true
 		}
 		out[i] = e
 	}
@@ -126,44 +133,92 @@ func pathsJSON(paths []link.PathStat) []map[string]any {
 // fails fast. quit, when there is one, ends yamabiko as an interrupt would
 // (POST /quit): the panel has no other way to stop a core it started with
 // rights it does not have itself.
-func runControl(addr string, cli relay.Transport, exits []string, cfgPath string, engine *appengine.Engine, ns *netstack.Engine, desk *names.Desk, quit func()) (stop func(), where string, err error) {
+func runControl(addr string, cli relay.Transport, exits []string, cfgPath string, apps *appsRouter, desk *names.Desk, quit func()) (stop func(), where string, err error) {
+	return serveControl(addr, cfgPath, newControl(cli, exits, cfgPath, apps, desk, quit))
+}
+
+// serveControl has control answer at addr: all of it at a socket file, and at an address and port
+// what may be looked at, with the rest at the file beside the configuration then.
+func serveControl(addr, cfgPath string, control http.Handler) (stop func(), where string, err error) {
 	ln, where, err := controlListen(addr, cfgPath)
 	if err != nil {
 		return nil, "", err
 	}
+	doors, open := []net.Listener{ln}, lookable
+	if !strings.HasPrefix(addr, "unix:") {
+		if file, at, err := controlListen(socketOf(cfgPath), cfgPath); err != nil {
+			open = []string{"/"} // or nobody could drive it
+			log.Printf("yamabiko: control: anybody on this machine can drive yamabiko at %s, for there is no socket file to do it by: %v", addr, err)
+		} else {
+			doors, where = append(doors, file), at+", and to look at "+where
+		}
+	}
+	return answers(local.Guard(control, open...), cfgPath, doors...), where, nil
+}
+
+// answers has h answer at each of doors, until it is stopped.
+func answers(h http.Handler, cfgPath string, doors ...net.Listener) (stop func()) {
+	watched, unwatch := context.WithCancel(context.Background())
+	if cfgPath != "" {
+		watchConfig(watched, cfgPath)
+	}
 	srv := &http.Server{
-		Handler:           newControl(cli, exits, cfgPath, engine, ns, desk, quit),
-		ConnContext:       markSocket,
+		Handler:           h,
+		BaseContext:       func(net.Listener) context.Context { return watched },
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       10 * time.Second,
 		WriteTimeout:      20 * time.Second, // subscription fetch is bounded to 15s
 		IdleTimeout:       30 * time.Second,
 		MaxHeaderBytes:    64 << 10,
 	}
-	go func() {
-		if err := srv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
-			log.Printf("yamabiko: control server stopped: %v", err)
-		}
-	}()
+	for _, ln := range doors {
+		go func() {
+			if err := srv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
+				log.Printf("yamabiko: control server stopped: %v", err)
+			}
+		}()
+	}
 	return func() {
+		unwatch() // a question that waits for news is not waited for
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		defer cancel()
 		_ = srv.Shutdown(ctx)
-		ln.Close() // and a socket's file with it, now: Serve may not have begun to close it
-	}, where, nil
+		for _, ln := range doors {
+			ln.Close() // and a socket's file with it, now: Serve may not have begun to close it
+		}
+	}
 }
 
 // newControl is the control plane without its listener: what answers the
 // requests. A run with no address to listen on -- inside a phone's VPN
 // service, where another application could reach a local port -- asks it
 // directly (Tunnel.Control).
-func newControl(cli relay.Transport, exits []string, cfgPath string, engine *appengine.Engine, ns *netstack.Engine, desk *names.Desk, quit func()) http.Handler {
+func newControl(cli relay.Transport, exits []string, cfgPath string, apps *appsRouter, desk *names.Desk, quit func()) http.Handler {
 	var configMu sync.Mutex // serializes config read-modify-write operations
+	var eff *effect
+	if c, ok := cli.(interface{ inEffect() *effect }); ok {
+		eff = c.inEffect()
+	}
+	beside := cfgPath // the lists of the rules are found beside it
+	if cfgPath == "" && eff != nil {
+		beside = eff.beside
+	}
+	_, elsewhere := cli.(runsElsewhere)
+	valid := func(d *conf.Doc) error {
+		err := validateYamabikoDoc(d)
+		if err == nil && elsewhere { // with an adapter of the system's
+			_, err = prepareForSystem(d)
+		}
+		return err
+	}
 	status := func() map[string]any {
-		i := cli.ActiveServer()
-		active := ""
-		if i >= 0 && i < len(exits) {
+		active, exits, twins := "", exits, map[string]string(nil)
+		if i := cli.ActiveServer(); i >= 0 && i < len(exits) {
 			active = exits[i]
+		}
+		if l, ok := cli.(*liveClient); ok {
+			active = l.ActiveExit()
+			exits, twins = l.all()
 		}
 		m := map[string]any{
 			"active":  active,
@@ -171,16 +226,32 @@ func newControl(cli relay.Transport, exits []string, cfgPath string, engine *app
 			"exits":   exits,
 			"stats":   metrics.Snapshot(cli.Stats(), cli.Hops()),
 		}
+		if len(twins) > 0 {
+			m["machines"] = twins // the exits of the config that are machines of the network, and their names there
+		}
+		if serviceRun.user != "" {
+			m["service"] = map[string]bool{"auto": serviceRun.auto.Load()}
+		}
+		// Until the first session is up: whose, and what came of the last try.
+		if w, ok := cli.(interface {
+			Waiting() (name, problem string, waiting bool)
+		}); ok {
+			if name, problem, waiting := w.Waiting(); waiting {
+				m["waiting"] = map[string]string{"name": name, "problem": problem}
+			}
+		}
 		if p, ok := cli.(interface{ Paths() []link.PathStat }); ok {
 			if paths := p.Paths(); len(paths) > 1 {
 				m["paths"] = pathsJSON(paths)
 			}
 		}
-		if engine != nil {
-			m["apps"] = engine.Snapshot() // live per-bucket counters
-		}
-		if ns != nil {
-			m["direct_engine"] = ns.Snapshot() // native direct: tcp/udp/dial-fail
+		apps.status(m)
+		if eff != nil { // what is saved and not in effect: until yamabiko starts again, or for a reason
+			left := *eff.left.Load()
+			if b, ok := cli.(interface{ Behind() string }); ok && left.problem == "" {
+				left.problem = b.Behind()
+			}
+			m["settings"] = map[string]any{"restart": append([]string{}, left.restart...), "problem": left.problem}
 		}
 		if desk != nil {
 			m["names"] = desk.Snapshot()
@@ -195,17 +266,19 @@ func newControl(cli relay.Transport, exits []string, cfgPath string, engine *app
 				m["lanes"] = lanes // each lane, the node it is set to and how that node is doing
 			}
 		}
+		if sv, ok := cli.(interface{ Servers() []serverView }); ok {
+			m["servers"] = sv.Servers() // each client that runs, and its session's paths
+		} else if s := scoreOf(cli); s != nil {
+			m["score"] = s // of the one server a proxy has
+		}
 		return m
 	}
 	// reloadNames gives the desk the rules about names in a config just
 	// written: they take effect at once. It returns what to add to the answer.
 	reloadNames := func(d *conf.Doc) string {
-		if desk == nil {
-			return ""
-		}
 		rulesMu.Lock()
 		defer rulesMu.Unlock()
-		rules, err := nameRules(d, cfgPath)
+		rules, err := nameRules(d, beside)
 		if err != nil {
 			return "; the rules about names were NOT applied: " + err.Error()
 		}
@@ -223,11 +296,30 @@ func newControl(cli relay.Transport, exits []string, cfgPath string, engine *app
 				ls.setLanes(lanes, routing)
 			}
 		}
-		if !desk.SetRules(rules) {
+		if desk == nil || !desk.SetRules(rules) {
 			return "" // the same rules: nothing to say, nothing disturbed
 		}
 		routeLists(desk)
 		return "; the rules about names took effect at once"
+	}
+	// takes has the run go by a configuration that was just written, and says what came of it.
+	takes := func(w http.ResponseWriter, d *conf.Doc) string {
+		if elsewhere { // what goes by it is given it by whoever keeps the file, and says itself
+			return ""
+		}
+		if eff == nil {
+			return ": restart yamabiko to go by it" + reloadNames(d)
+		}
+		_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(time.Minute)) // it may be thousands of routes
+		left := eff.take(d)
+		note := ": in effect"
+		if len(left.restart) > 0 {
+			note = ": in effect, but once yamabiko starts again for " + strings.Join(left.restart, ", ")
+		}
+		if left.problem != "" {
+			note += "; not as saved: " + left.problem
+		}
+		return note + reloadNames(d)
 	}
 	writeJSON := func(w http.ResponseWriter, v any) {
 		w.Header().Set("Content-Type", "application/json; charset=utf-8")
@@ -258,6 +350,16 @@ func newControl(cli relay.Transport, exits []string, cfgPath string, engine *app
 		name := r.URL.Query().Get("exit")
 		// ?lane= sets that lane to the node, and not the exit in use.
 		if lane := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("lane"))); lane != "" {
+			if elsewhere {
+				configMu.Lock()
+				defer configMu.Unlock()
+				if err := setLaneInConfig(cfgPath, lane, name); err != nil {
+					http.Error(w, err.Error(), http.StatusBadRequest)
+					return
+				}
+				w.WriteHeader(http.StatusAccepted)
+				return
+			}
 			lm, ok := cli.(laneMover)
 			if !ok {
 				http.Error(w, "this run has no lanes", http.StatusBadRequest)
@@ -287,6 +389,10 @@ func newControl(cli relay.Transport, exits []string, cfgPath string, engine *app
 			m := status()
 			m["moved"] = res
 			writeJSON(w, m)
+			return
+		}
+		if l, ok := cli.(*liveClient); ok && name == "" && cfgPath == "" && l.Leave() { // a phone's (RunTunnel): its system is told
+			writeJSON(w, status())
 			return
 		}
 		// A run that can move does so without a restart: the new exit or node
@@ -327,7 +433,7 @@ func newControl(cli relay.Transport, exits []string, cfgPath string, engine *app
 			// the next run can start on: nodes each have their own password
 			// and transport, so moving between them is a restart. Record the
 			// choice and say that it waits for one (202).
-			if cfgPath == "" {
+			if cfgPath == "" || goesInside(name) && !elsewhere {
 				http.Error(w, "unknown exit "+name, http.StatusBadRequest)
 				return
 			}
@@ -337,6 +443,10 @@ func newControl(cli relay.Transport, exits []string, cfgPath string, engine *app
 			if err != nil {
 				http.Error(w, err.Error(), code)
 				return
+			}
+			if name == "" && thisRun != nil { // the end of a run undoes what an exit had it do to the system
+				note = "yamabiko begins anew, without an exit"
+				thisRun.Soon("no exit is to be used")
 			}
 			w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 			w.WriteHeader(http.StatusAccepted)
@@ -374,21 +484,24 @@ func newControl(cli relay.Transport, exits []string, cfgPath string, engine *app
 				http.Error(w, "invalid config: "+err.Error(), http.StatusBadRequest)
 				return
 			}
-			if err := validateYamabikoDoc(d); err != nil {
+			if err := valid(d); err != nil {
 				http.Error(w, "invalid config: "+err.Error(), http.StatusBadRequest)
 				return
 			}
-			if _, err := nameRules(d, cfgPath); err != nil { // lists are found beside the file
+			if _, err := nameRules(d, beside); err != nil {
 				http.Error(w, "invalid config: "+err.Error(), http.StatusBadRequest)
+				return
+			}
+			if tries(w, r, b) {
 				return
 			}
 			// The write and the reload under one lock: two saves at once leave
 			// the desk on the rules of the file that won.
 			configMu.Lock()
-			err = writeFileAtomic(cfgPath, b, 0o600)
+			err = conf.Replace(cfgPath, b, 0o600)
 			note := ""
 			if err == nil {
-				note = reloadNames(d)
+				note = takes(w, d)
 			}
 			configMu.Unlock()
 			if err != nil {
@@ -396,9 +509,7 @@ func newControl(cli relay.Transport, exits []string, cfgPath string, engine *app
 				return
 			}
 			w.Header().Set("Content-Type", "text/plain; charset=utf-8")
-			_, _ = io.WriteString(w, fmt.Sprintf(
-				"saved %d bytes to %s — exit switching is live; restart yamabiko to apply other changes",
-				len(b), cfgPath)+note)
+			fmt.Fprintf(w, "saved %d bytes to %s%s", len(b), cfgPath, note)
 		default:
 			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		}
@@ -415,7 +526,9 @@ func newControl(cli relay.Transport, exits []string, cfgPath string, engine *app
 				http.Error(w, err.Error(), http.StatusInternalServerError)
 				return
 			}
-			writeJSON(w, fieldsFromDoc(d))
+			f := fieldsFromDoc(d)
+			f.LookCut = slices.Sorted(maps.Keys(sites.Cut()))
+			writeJSON(w, f)
 		case http.MethodPost:
 			b, err := readLimited(r.Body, 1<<20)
 			if err != nil {
@@ -447,26 +560,49 @@ func newControl(cli relay.Transport, exits []string, cfgPath string, engine *app
 				http.Error(w, "composed config invalid: "+err.Error(), http.StatusInternalServerError)
 				return
 			}
-			if err := validateYamabikoDoc(d); err != nil {
+			if err := valid(d); err != nil {
 				http.Error(w, "composed config invalid: "+err.Error(), http.StatusBadRequest)
 				return
 			}
-			if _, err := nameRules(d, cfgPath); err != nil {
+			if _, err := nameRules(d, beside); err != nil {
 				http.Error(w, "composed config invalid: "+err.Error(), http.StatusBadRequest)
 				return
 			}
-			if err := writeFileAtomic(cfgPath, []byte(toml), 0o600); err != nil {
+			if tries(w, r, []byte(toml)) {
+				return
+			}
+			if err := conf.Replace(cfgPath, []byte(toml), 0o600); err != nil {
 				http.Error(w, err.Error(), http.StatusInternalServerError)
 				return
 			}
+			note := takes(w, d)
 			w.Header().Set("Content-Type", "text/plain; charset=utf-8")
-			_, _ = io.WriteString(w, fmt.Sprintf(
-				"saved %d bytes to %s — exit switching is live; restart yamabiko to apply other changes",
-				len(toml), cfgPath)+reloadNames(d))
+			fmt.Fprintf(w, "saved %d bytes to %s%s", len(toml), cfgPath, note)
 		default:
 			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		}
 	})
+	if cfgPath == "" && eff != nil {
+		// The configuration is kept by the program that this run is part of, which hands on one that has
+		// changed. Nothing is written.
+		mux.HandleFunc("POST /take", func(w http.ResponseWriter, r *http.Request) {
+			b, err := readLimited(r.Body, 1<<20)
+			var d *conf.Doc
+			if err == nil {
+				d, err = conf.Parse(b)
+			}
+			if err == nil {
+				err = valid(d)
+			}
+			if err != nil {
+				http.Error(w, "invalid config: "+err.Error(), http.StatusBadRequest)
+				return
+			}
+			configMu.Lock()
+			defer configMu.Unlock()
+			_, _ = io.WriteString(w, strings.TrimPrefix(takes(w, d), ": "))
+		})
+	}
 	// GET: the subscription the config remembers. POST: fetch it (?url= or the
 	// body names it; with neither, the remembered one is fetched again) and
 	// replace the nodes it gave before with the ones it gives now.
@@ -538,16 +674,16 @@ func newControl(cli relay.Transport, exits []string, cfgPath string, engine *app
 			http.Error(w, "composed config invalid: "+err.Error(), http.StatusInternalServerError)
 			return
 		}
-		if err := validateYamabikoDoc(d2); err != nil {
+		if err := valid(d2); err != nil {
 			http.Error(w, "composed config invalid: "+err.Error(), http.StatusBadRequest)
 			return
 		}
-		if err := writeFileAtomic(cfgPath, []byte(toml), 0o600); err != nil {
+		if err := conf.Replace(cfgPath, []byte(toml), 0o600); err != nil {
 			http.Error(w, err.Error(), http.StatusInternalServerError)
 			return
 		}
-		note := fmt.Sprintf("%d nodes from the subscription, %d in all (%d before); restart yamabiko to use them",
-			len(nodes), len(f.Nodes), before)
+		note := fmt.Sprintf("%d nodes from the subscription, %d in all (%d before)%s",
+			len(nodes), len(f.Nodes), before, takes(w, d2))
 		if dropped != "" {
 			note += fmt.Sprintf(". The exit to start on, %q, is no longer listed: yamabiko will start on the first node", dropped)
 		}
@@ -580,16 +716,51 @@ func newControl(cli relay.Transport, exits []string, cfgPath string, engine *app
 		}
 		writeJSON(w, out)
 	})
+	mux.HandleFunc("/flows", func(w http.ResponseWriter, r *http.Request) {
+		if !requireGET(w, r) {
+			return
+		}
+		fv, ok := cli.(interface {
+			Flows() []flowView
+			FlowNews() *news.News
+		})
+		if !ok {
+			http.Error(w, "this run keeps no book of its connections", http.StatusNotFound)
+			return
+		}
+		// What goes by the system's routes alone nobody tells of.
+		answer(w, r, fv.FlowNews(), 2*time.Second, func() map[string]any {
+			return map[string]any{"flows": fv.Flows()}
+		})
+	})
+	mux.HandleFunc("/flows/cut", func(w http.ResponseWriter, r *http.Request) {
+		c, ok := cli.(interface{ CutFlows(name string) int })
+		name := r.URL.Query().Get("name")
+		switch {
+		case r.Method != http.MethodPost:
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		case !ok || name == "":
+			http.Error(w, "name= says whose connections to close", http.StatusBadRequest)
+		default:
+			writeJSON(w, map[string]int{"closed": c.CutFlows(name)})
+		}
+	})
 	mux.HandleFunc("/nodes", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodGet {
 			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 			return
 		}
-		if cfgPath == "" {
+		var d *conf.Doc
+		var err error
+		switch {
+		case cfgPath != "":
+			d, err = conf.ParseFile(cfgPath)
+		case eff != nil:
+			d = eff.now()
+		default:
 			http.Error(w, "no config file", http.StatusNotFound)
 			return
 		}
-		d, err := conf.ParseFile(cfgPath)
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusInternalServerError)
 			return
@@ -598,6 +769,9 @@ func newControl(cli relay.Transport, exits []string, cfgPath string, engine *app
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusRequestEntityTooLarge)
 			return
+		}
+		if elsewhere || cfgPath == "" { // a phone's
+			overUDP(targets)
 		}
 		ctx, cancel := context.WithTimeout(r.Context(), 6*time.Second)
 		defer cancel()
@@ -608,17 +782,22 @@ func newControl(cli relay.Transport, exits []string, cfgPath string, engine *app
 		}
 		jobs := make(chan probeJob)
 		var wg sync.WaitGroup
-		workers := min(len(targets), 16)
+		workers, times := min(len(targets), 16), 3 // a path may hold one packet up by as much again: the least of three is how far it is
+		if len(targets) > workers {
+			times = 1
+		}
 		globalPassword := configPassword(d)
-		insecureTLS := d.Bool("tcp-insecure", false)
 		for range workers {
 			wg.Add(1)
 			go func() {
 				defer wg.Done()
 				for job := range jobs {
 					n := job.n
-					if n.Transport == yamabikoTransportFakeTCP || n.Transport == yamabikoTransportFakeTCPAuto {
-						continue // raw fake-TCP probing needs Linux/root; do not mis-probe it as UDP.
+					// Under TCP headers too it is asked over UDP, which a server commonly takes
+					// beside: a check is not to load a driver. One that does not answer so may
+					// be there all the same.
+					if n.Transport != yamabikoTransportUDP && n.Look != "" {
+						continue
 					}
 					password := n.Password
 					if password == "" {
@@ -627,17 +806,31 @@ func newControl(cli relay.Transport, exits []string, cfgPath string, engine *app
 					if password == "" || ctx.Err() != nil { // a key not yet derived costs a fraction of a second: not past the deadline
 						continue
 					}
-					pcfg := relay.Config{PSK: pskFor(password), MaxWire: 1452, Obfs: n.Obfs, ObfsPrefix: n.ObfsPrefix, Control: probeControl}
+					pcfg := relay.Config{PSK: pskFor(password), MaxWire: 1452, Obfs: n.Obfs, Control: probeControl, Hellos: &hellos, Sites: &sites}
 					if n.Look != "" { // the node takes sessions from the look's handshake alone
-						pcfg.Look, pcfg.LookName, pcfg.Obfs = n.Look, n.SNI, false
+						pcfg.Look, pcfg.LookName, pcfg.Obfs, pcfg.TwoKeys = n.Look, n.SNI, false, n.Hello == "browser"
 					}
-					var tlsConf *tls.Config
-					if n.Transport == yamabikoTransportTCP && n.SNI != "" && n.Look == "" {
-						tlsConf = streamconn.ClientTLSConfig(n.SNI, insecureTLS)
-					}
-					if rtt, err := relay.Probe(ctx, n.Server, pcfg, n.Transport, tlsConf); err == nil {
-						out[job.i].RTTms = rtt.Milliseconds()
-						out[job.i].OK = true
+					for range times {
+						var rtt time.Duration
+						var err error
+						if n.Via != "" {
+							// Through its chain, as the client goes: the first relay
+							// under the chain's key, the server under its own.
+							var first *net.UDPAddr
+							if first, err = net.ResolveUDPAddr("udp", n.Server); err == nil {
+								hop := pcfg
+								hop.PSK = pskFor(n.Via)
+								rtt, err = relay.ProbeVia(ctx, first, hop, pcfg)
+							}
+						} else {
+							rtt, err = relay.Probe(ctx, n.Server, pcfg)
+						}
+						if err != nil {
+							break
+						}
+						if o := &out[job.i]; !o.OK || rtt.Milliseconds() < o.RTTms {
+							o.RTTms, o.OK = rtt.Milliseconds(), true
+						}
 					}
 				}
 			}()
@@ -651,14 +844,14 @@ func newControl(cli relay.Transport, exits []string, cfgPath string, engine *app
 		}
 		close(jobs)
 		wg.Wait()
-		writeJSON(w, out)
+		writeJSON(w, append(out, theNode.Load().stats()...))
 	})
 	mux.HandleFunc("/status", func(w http.ResponseWriter, r *http.Request) {
 		if requireGET(w, r) {
-			writeJSON(w, status())
+			answer(w, r, &sessionNews, 0, status)
 		}
 	})
-	mux.HandleFunc("/logs", logsHandler(coreLog, writeJSON))
+	mux.Handle("/logs", coreLog)
 	// GET /names: the desk's counters and what became of the names seen lately.
 	mux.HandleFunc("/names", func(w http.ResponseWriter, r *http.Request) {
 		if !requireGET(w, r) {
@@ -668,7 +861,9 @@ func newControl(cli relay.Transport, exits []string, cfgPath string, engine *app
 			writeJSON(w, map[string]any{"enabled": false})
 			return
 		}
-		writeJSON(w, map[string]any{"enabled": true, "stats": desk.Snapshot(), "recent": desk.Recent()})
+		answer(w, r, &desk.News, 0, func() map[string]any {
+			return map[string]any{"enabled": true, "stats": desk.Snapshot(), "recent": desk.Recent()}
+		})
 	})
 	// GET /names/try?name=N: which way a name would go and why, asking nobody.
 	mux.HandleFunc("/names/try", func(w http.ResponseWriter, r *http.Request) {
@@ -687,6 +882,12 @@ func newControl(cli relay.Transport, exits []string, cfgPath string, engine *app
 		verdict, by := desk.Try(name)
 		writeJSON(w, map[string]string{"name": name, "verdict": verdict, "by": by})
 	})
+	mux.HandleFunc("/service", serviceHandler)
+	meshHandlers(mux, &configMu)
+	new(afar).handle(mux)
+	if thisRun != nil {
+		thisRun.Handle(mux, nil)
+	}
 	var quitOnce sync.Once
 	// The devices that may use the SOCKS/HTTP proxy from the local network:
 	// GET lists the keys with the links a device imports them by, POST
@@ -698,43 +899,48 @@ func newControl(cli relay.Transport, exits []string, cfgPath string, engine *app
 			http.Error(w, "no config file", http.StatusNotFound)
 			return
 		}
+		name, err := r.URL.Query().Get("name"), error(nil)
 		configMu.Lock()
-		defer configMu.Unlock()
-		name := r.URL.Query().Get("name")
 		switch r.Method {
 		case http.MethodGet:
 		case http.MethodPost:
-			if _, err := addSocksKey(cfgPath, name); err != nil {
-				http.Error(w, err.Error(), http.StatusBadRequest)
-				return
-			}
+			_, err = addSocksKey(cfgPath, name)
 		case http.MethodDelete:
-			if err := removeSocksKey(cfgPath, name); err != nil {
-				http.Error(w, err.Error(), http.StatusBadRequest)
-				return
-			}
+			err = removeSocksKey(cfgPath, name)
 		default:
+			configMu.Unlock()
 			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 			return
 		}
-		d, err := conf.ParseFile(cfgPath)
+		configMu.Unlock()
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		see := func() (map[string]any, error) {
+			configMu.Lock()
+			defer configMu.Unlock()
+			d, err := conf.ParseFile(cfgPath)
+			if err != nil {
+				return nil, err
+			}
+			keys := socksKeys(d)
+			list := make([]map[string]any, 0, len(keys))
+			for _, n := range slices.Sorted(maps.Keys(keys)) {
+				list = append(list, map[string]any{"name": n, "links": socksLinks(d, n, keys[n])})
+			}
+			return map[string]any{"listen": proxyListen(d), "keys": list}, nil
+		}
+		last, err := see()
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusInternalServerError)
 			return
 		}
-		keys := socksKeys(d)
-		names := make([]string, 0, len(keys))
-		for n := range keys {
-			names = append(names, n)
-		}
-		slices.Sort(names)
-		list := make([]map[string]any, 0, len(names))
-		for _, n := range names {
-			list = append(list, map[string]any{"name": n, "links": socksLinks(d, n, keys[n])})
-		}
-		writeJSON(w, map[string]any{
-			"listen": d.Str("socks-listen", ""),
-			"keys":   list,
+		answer(w, r, &configNews, 0, func() map[string]any {
+			if now, err := see(); err == nil { // one that cannot be read just now is as it was
+				last = now
+			}
+			return last
 		})
 	})
 	// GET /socks/qr?name=N&i=K: the K-th link of the key N as a QR code (PNG).
@@ -755,17 +961,16 @@ func newControl(cli relay.Transport, exits []string, cfgPath string, engine *app
 			http.Error(w, "no such key or link", http.StatusNotFound)
 			return
 		}
-		c, err := qr.Encode([]byte(links[i]))
-		if err == nil {
-			var b []byte
-			if b, err = c.PNG(8, 4); err == nil {
-				w.Header().Set("Content-Type", "image/png")
-				w.Header().Set("Cache-Control", "no-store")
-				_, _ = w.Write(b)
-				return
-			}
+		drawQR(w, links[i])
+	})
+	// POST /qr: the text it is sent, an invitation, as a QR code (PNG).
+	mux.HandleFunc("POST /qr", func(w http.ResponseWriter, r *http.Request) {
+		b, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 1<<10))
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
 		}
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		drawQR(w, string(b))
 	})
 	mux.HandleFunc("/quit", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost {
@@ -797,7 +1002,22 @@ func newControl(cli relay.Transport, exits []string, cfgPath string, engine *app
 		}
 	})
 
-	return localGuard(mux)
+	return mux
+}
+
+// tries is of a configuration sent with try=: this yamabiko begins again with it, on trial
+// until somebody says that it stays (anew.Run). false: it was not to be tried.
+func tries(w http.ResponseWriter, r *http.Request, config []byte) bool {
+	if !r.URL.Query().Has("try") {
+		return false
+	}
+	if thisRun == nil {
+		http.Error(w, "this yamabiko is part of another program, and does not begin again by itself", http.StatusNotImplemented)
+		return true
+	}
+	trial, err := thisRun.Try(string(config))
+	anew.Say(w, map[string]any{"trial_ms": trial.Milliseconds()}, err)
+	return true
 }
 
 func decodeJSONStrict(b []byte, dst any) error {
@@ -816,40 +1036,6 @@ func decodeJSONStrict(b []byte, dst any) error {
 	return nil
 }
 
-// localGuard restricts the control plane to local callers. The privileged API
-// (switch exit, rewrite the config file, fetch a subscription URL) must never be
-// reachable off-box even if the operator binds `control` to a routable interface,
-// nor driveable by a malicious web page in the user's browser (CSRF, e.g.
-// <img src=http://127.0.0.1:PORT/switch?exit=...>). It enforces both: a loopback
-// peer address, and rejection of cross-site browser requests via the Fetch-Metadata
-// and Origin signals (a native GUI / curl sends neither and is unaffected).
-func localGuard(h http.Handler) http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Context().Value(viaSocket{}) == nil && !loopbackAddr(r.RemoteAddr) {
-			http.Error(w, "control plane is loopback-only", http.StatusForbidden)
-			return
-		}
-		// A browser can connect to loopback after a domain's DNS answer changes.
-		// Its Host still names that domain, even for a same-origin GET with no
-		// Origin header. Reject it before exposing config or control operations.
-		if !originIsLoopback("http://" + r.Host) {
-			http.Error(w, "control plane requires a loopback host", http.StatusForbidden)
-			return
-		}
-		w.Header().Set("Cache-Control", "no-store")
-		w.Header().Set("X-Content-Type-Options", "nosniff")
-		if strings.EqualFold(r.Header.Get("Sec-Fetch-Site"), "cross-site") {
-			http.Error(w, "cross-site request blocked", http.StatusForbidden)
-			return
-		}
-		if o := r.Header.Get("Origin"); o != "" && !originIsLoopback(o) {
-			http.Error(w, "cross-origin request blocked", http.StatusForbidden)
-			return
-		}
-		h.ServeHTTP(w, r)
-	})
-}
-
 func readLimited(r io.Reader, max int64) ([]byte, error) {
 	b, err := io.ReadAll(io.LimitReader(r, max+1))
 	if err != nil {
@@ -861,6 +1047,23 @@ func readLimited(r io.Reader, max int64) ([]byte, error) {
 	return b, nil
 }
 
+// drawQR answers with a text as a QR code.
+func drawQR(w http.ResponseWriter, text string) {
+	c, err := qr.Encode([]byte(text))
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusRequestEntityTooLarge)
+		return
+	}
+	b, err := c.PNG(8, 4)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	w.Header().Set("Content-Type", "image/png")
+	w.Header().Set("Cache-Control", "no-store")
+	_, _ = w.Write(b)
+}
+
 func requireGET(w http.ResponseWriter, r *http.Request) bool {
 	if r.Method != http.MethodGet {
 		w.Header().Set("Allow", http.MethodGet)
@@ -868,34 +1071,4 @@ func requireGET(w http.ResponseWriter, r *http.Request) bool {
 		return false
 	}
 	return true
-}
-
-func loopbackAddr(remote string) bool {
-	host, _, err := net.SplitHostPort(remote)
-	if err != nil {
-		host = remote
-	}
-	ip := net.ParseIP(host)
-	return ip != nil && ip.IsLoopback()
-}
-
-func originIsLoopback(origin string) bool {
-	u, err := url.Parse(origin)
-	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.User != nil {
-		return false
-	}
-	if strings.EqualFold(u.Hostname(), "localhost") {
-		return true
-	}
-	ip := net.ParseIP(u.Hostname())
-	return ip != nil && ip.IsLoopback()
-}
-
-// exitSNI is the server name the config's exits ask for: the look's name when
-// the config has a look, else the TLS name of the tcp transport.
-func exitSNI(d *conf.Doc) string {
-	if configLook(d) != "" {
-		return configLookName(d)
-	}
-	return d.Str("tcp-sni", "")
 }

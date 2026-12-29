@@ -7,11 +7,8 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
-	"fmt"
-	"log"
 	"runtime/debug"
 	"sync"
-	"syscall"
 	"time"
 
 	"github.com/AFK-in-RL/tsubasa/relay"
@@ -25,7 +22,7 @@ import (
 // (PacketFlow.WritePacket). It is the same code the command runs with an
 // adapter of its own: yamabiko.RunTunnel.
 //
-// One tunnel runs at a time, and not beside a proxy (Start, Proxy).
+// One tunnel runs at a time, and not beside the proxy of Start.
 
 // PacketFlow is the system's adapter, as the VPN service holds it.
 type PacketFlow interface {
@@ -33,44 +30,11 @@ type PacketFlow interface {
 	// bytes are valid during the call alone: an implementation that keeps
 	// them copies them.
 	WritePacket(packet []byte)
-}
-
-// Protector keeps one of this program's own sockets outside the adapter, on
-// a system that does not do so by itself: Android's VpnService.protect. It
-// is called with the socket's file descriptor before the socket connects,
-// for every socket the tunnel opens outside the adapter. Returning false
-// fails that connection rather than letting it ride in the tunnel.
-type Protector interface {
-	Protect(fd int) bool
-}
-
-// protectControl is a Protector as the net.Dialer.Control the tunnel's
-// sockets are opened through.
-func protectControl(p Protector) func(network, address string, c syscall.RawConn) error {
-	return protectControlLog(p, log.Printf)
-}
-
-// protectControlLog is protectControl, telling logf of what was refused.
-func protectControlLog(p Protector, logf func(string, ...any)) func(network, address string, c syscall.RawConn) error {
-	if p == nil {
-		return nil
-	}
-	return func(network, address string, c syscall.RawConn) error {
-		var refused bool
-		err := c.Control(func(fd uintptr) {
-			refused = !p.Protect(int(fd))
-		})
-		if err != nil {
-			logf("yamabiko: protect: %s socket to %s: %v", network, address, err)
-			return err
-		}
-		if refused {
-			err = fmt.Errorf("protect refused the %s socket to %s: it would ride in the tunnel", network, address)
-			logf("yamabiko: %v", err)
-			return err
-		}
-		return nil
-	}
+	// ChangeSettings says that the adapter is to be given these from now on, in place of
+	// what StartTunnel returned: an exit was chosen where there was none, or none in its
+	// place, or without one the machines of the owner's network are others. It is to
+	// return soon.
+	ChangeSettings(settings string)
 }
 
 var tunnel struct {
@@ -86,22 +50,24 @@ var tunnel struct {
 type flowDevice struct {
 	in   chan []byte
 	flow PacketFlow
-	wait *time.Timer
+	wake chan struct{} // WakeRead: a read that waits returns now
 }
 
 func (d *flowDevice) ReadPacket() ([]byte, error) {
 	select {
 	case p := <-d.in:
 		return p, nil
-	default:
-	}
-	d.wait.Reset(time.Second)
-	select {
-	case p := <-d.in:
-		d.wait.Stop()
-		return p, nil
-	case <-d.wait.C:
+	case <-d.wake:
 		return nil, relay.ErrNoPacket
+	}
+}
+
+// WakeRead ends the wait of a ReadPacket under way, or of the next
+// (relay.ReadWaker).
+func (d *flowDevice) WakeRead() {
+	select {
+	case d.wake <- struct{}{}:
+	default:
 	}
 }
 
@@ -110,37 +76,25 @@ func (d *flowDevice) Close() error                 { return nil }
 
 // StartTunnel runs the tunnel a configuration describes (yamabiko's own TOML
 // for the adapter mode: tun-addr and no socks-listen) over flow, and returns
-// once the tunnel is up, with what the system's adapter is to be given, as
-// JSON: {"address", "prefix", "mtu", "dns": [...], "outside": [...], "ipv6"},
+// once the tunnel is up: with its exit reached, or without it after some
+// seconds (yamabiko.RunTunnel). What the system's adapter is to be given it
+// returns as JSON:
+// {"address", "prefix", "mtu", "dns": [...], "outside": [...], "ipv6"},
 // and "address6" and "prefix6" where the config has IPv6 carried.
-// outside lists the IPv4 networks to keep outside the adapter. stateDir is a
-// directory of the application's own where what the names desk's probes found
-// and the copies of the lists named by address are kept between runs; empty
-// keeps nothing, and fetches no list.
+// outside lists the IPv4 networks to keep outside the adapter. Where there is no exit
+// (exits = []), "inside" lists all that is to come in: the other machines of the owner's
+// network and what is behind them; and dns is to be asked for names that end in one of
+// "names" alone. stateDir is a directory of the application's own where what the names
+// desk's probes found, the copies of the lists named by address and what this phone has of
+// the network are kept between runs; empty keeps nothing, and fetches no list.
+//
+// The network is seen to by TunnelControl, as from the panel: GET /mesh, POST /mesh/join,
+// GET /at/NAME/... (docs/how-it-works.md).
 //
 // It returns an error, and leaves nothing running, if the configuration is
 // wrong, if a tunnel is running already, or if the tunnel has not come up
 // within twenty seconds.
-//
-// StartTunnel is for a system that keeps this program's own sockets outside
-// the adapter by itself (iOS). Where it does not (Android), the service
-// calls StartTunnelProtected with its VpnService.protect instead.
 func StartTunnel(config, stateDir string, flow PacketFlow) (string, error) {
-	return startTunnel(config, stateDir, flow, nil)
-}
-
-// StartTunnelProtected is StartTunnel where every socket the tunnel opens
-// outside the adapter -- to the server, for the checks of exits and nodes,
-// for what goes direct, and for the domestic resolvers -- is first given to
-// p.Protect, and a refusal fails that connection. p must not be nil.
-func StartTunnelProtected(config, stateDir string, flow PacketFlow, p Protector) (string, error) {
-	if p == nil {
-		return "", errors.New("no protector was given")
-	}
-	return startTunnel(config, stateDir, flow, p)
-}
-
-func startTunnel(config, stateDir string, flow PacketFlow, p Protector) (string, error) {
 	if flow == nil {
 		return "", errors.New("no adapter was given")
 	}
@@ -155,9 +109,7 @@ func startTunnel(config, stateDir string, flow PacketFlow, p Protector) (string,
 	tunnel.cancel, tunnel.done, tunnel.in, tunnel.run, tunnel.lastErr = cancel, done, in, nil, ""
 	tunnel.Unlock()
 
-	wait := time.NewTimer(time.Hour)
-	wait.Stop()
-	dev := &flowDevice{in: in, flow: flow, wait: wait}
+	dev := &flowDevice{in: in, flow: flow, wake: make(chan struct{}, 1)}
 	type up struct {
 		settings yamabiko.TunnelSettings
 		run      *yamabiko.Tunnel
@@ -165,9 +117,11 @@ func startTunnel(config, stateDir string, flow PacketFlow, p Protector) (string,
 	ready := make(chan up, 1)
 	failed := make(chan error, 1)
 	go func() {
-		err := yamabiko.RunTunnel(ctx, []byte(config), dev,
-			yamabiko.TunnelOptions{StateDir: stateDir, Control: protectControl(p)},
-			func(s yamabiko.TunnelSettings, t *yamabiko.Tunnel) { ready <- up{s, t} })
+		err := yamabiko.RunTunnel(ctx, []byte(config), dev, yamabiko.TunnelOptions{StateDir: stateDir, Changed: func(s yamabiko.TunnelSettings) {
+			if b, err := json.Marshal(s); err == nil {
+				flow.ChangeSettings(string(b))
+			}
+		}}, func(s yamabiko.TunnelSettings, t *yamabiko.Tunnel) { ready <- up{s, t} })
 		tunnel.Lock()
 		if tunnel.done == done { // not stopped and started again meanwhile
 			tunnel.cancel, tunnel.in, tunnel.run = nil, nil, nil
@@ -256,19 +210,59 @@ func TunnelLastError() string {
 // as a local program asks yamabiko's control address: method and target are
 // those of the request ("GET", "/status"; "POST", "/switch?exit=NAME";
 // "POST", "/switch?exit=NAME&lane=LANE"; "GET", "/names"), body its body. No
-// port is opened for this. The answer is JSON: {"status": the HTTP status,
-// "body": the answer's body as text}; with no tunnel running the status is
-// 503.
-func TunnelControl(method, target, body string) string {
+// port is opened for this. With no tunnel running the status is 503.
+func TunnelControl(method, target, body string) *Answer {
 	tunnel.Lock()
 	run := tunnel.run
 	tunnel.Unlock()
-	status, answer := 503, []byte("no tunnel is running")
-	if run != nil {
-		status, answer = run.Control(method, target, []byte(body))
+	if run == nil {
+		return &Answer{503, []byte("no tunnel is running")}
 	}
-	b, _ := json.Marshal(map[string]any{"status": status, "body": string(answer)})
-	return string(b)
+	return answerOf(run, method, target, body)
+}
+
+// Answer is what was answered: the HTTP status, and the body.
+type Answer struct {
+	Status int
+	Body   []byte
+}
+
+func answerOf(of *yamabiko.Tunnel, method, target, body string) *Answer {
+	status, answer := of.Control(method, target, []byte(body))
+	return &Answer{status, answer}
+}
+
+var settings struct {
+	sync.Mutex
+	path string
+	of   *yamabiko.Tunnel
+}
+
+// Settings asks about the configuration that the application keeps in the file at path, or has it
+// changed, as TunnelControl asks a tunnel: "/config", "/config/fields" (what a form has), "/subscription",
+// "/nodes" (each server tried), "/switch?exit=NAME" and "&lane=LANE" (what is chosen for the next start),
+// and "/qr". It is answered in the calling process, with a tunnel running in another or none: it derives
+// the keys of the passwords, which a VPN service has not the memory for. One that runs is given what has
+// changed by TunnelControl("POST", "/take", the configuration), and the keys before that (PrimeKeys); what
+// that says is what of it waits for the next start, as "settings" of "/status" does.
+func Settings(path, method, target, body string) *Answer {
+	settings.Lock()
+	if settings.of == nil || settings.path != path {
+		settings.path, settings.of = path, yamabiko.Settings(path)
+	}
+	of := settings.of
+	settings.Unlock()
+	return answerOf(of, method, target, body)
+}
+
+// FirstConfig is a configuration made from what a person has pasted: the links of
+// servers, the address of a subscription, which is fetched, or nothing, for a phone that
+// goes out by no exit until one is chosen. home is the country whose networks stay
+// outside the tunnel, as its two letters.
+func FirstConfig(pasted, home string) (string, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), startWait)
+	defer cancel()
+	return yamabiko.FirstConfig(ctx, pasted, home, "")
 }
 
 // DeriveKeys derives the key of every password a configuration names and
