@@ -76,8 +76,14 @@ type Stand struct {
 	Resolver netip.AddrPort // who is asked for it
 	Lane     string         // the lane that a rule gives it; "" is the exit in use
 	Inside   bool           // it goes into the tunnel, by what is known of it now: a connection can begin by it
-	said     *answer
+	// ByAddress says that no rule is about the name, and one is about some addresses: where it goes is
+	// certain once its own is known.
+	ByAddress bool
+	said      *answer
 }
+
+// WhenKnown is a doorbell: it is closed once the addresses are known, which Known has then.
+func (s Stand) WhenKnown() <-chan struct{} { return s.said.known }
 
 // Known is the addresses of the name, if they are known by now. It may have none.
 func (s Stand) Known() (addrs []netip.Addr, ok bool) {
@@ -115,7 +121,9 @@ func (d *Desk) Stand(a netip.Addr) (s Stand, ok bool) {
 	if st.said.isKnown() && now.Sub(st.at) >= standAgain { // whoever goes by it has had it for long
 		ask = d.askLocked(st)
 	}
-	s = Stand{st.name, st.resolver, d.LaneOfName(st.name), d.insideLocked(st.name, now), st.said}
+	r := d.rules.Load()
+	verdict, _ := r.Match(st.name)
+	s = Stand{st.name, st.resolver, d.LaneOfName(st.name), d.insideLocked(st.name, now), verdict == None && r.HasNets(), st.said}
 	d.mu.Unlock()
 	if ask != nil {
 		d.opt().Ask(ask)
@@ -309,14 +317,18 @@ func (d *Desk) settleLocked(st *stand, addrs []netip.Addr, now time.Time) {
 func (d *Desk) Outside(a netip.Addr) bool {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	if a = a.Unmap(); !d.table.routable(a) {
+	return d.outsideLocked(a.Unmap())
+}
+
+func (d *Desk) outsideLocked(a netip.Addr) bool {
+	if !d.table.routable(a) {
 		return true
 	}
 	if e := d.table.entries[a]; e != nil && e.routed != routeNone {
 		return e.routed == routeDirect
 	}
-	if rule, _ := d.rules.Load().Net(a); rule != nil {
-		return rule.Verdict == Direct
+	if out, has := d.NetOut(a); has {
+		return out
 	}
 	return d.table.direct.Contains(a)
 }

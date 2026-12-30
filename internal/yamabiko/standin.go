@@ -30,26 +30,49 @@ type standsFor func(netip.Addr) (names.Stand, bool)
 
 var errNoAddress = errors.New("the name has no address")
 
-// toItsName opens a connection to what a program has at, a stand-in, for. If the name's addresses
+// toItsName opens k, a connection to a stand-in, to what the program has that for. If the name's addresses
 // are not known yet it begins by the name, and else, or where the exit takes none, it goes to one
-// of them.
-func (r *streamRouter) toItsName(ctx context.Context, network string, s names.Stand, at netip.AddrPort) (net.Conn, error) {
+// of them. By a rule about addresses that may be another way than it began: it begins again there, then.
+func (r *streamRouter) toItsName(ctx context.Context, network string, s names.Stand, k flowKey) (net.Conn, error) {
 	toOne := func(ctx context.Context) (net.Conn, error) {
-		return eachOf(ctx, s, at.Port(), func(to netip.AddrPort) (net.Conn, error) {
-			if r.elsewhere(to.Addr()) {
-				return r.system.DialContext(ctx, network, to.String())
+		return eachOf(ctx, s, k.Dst.Port(), func(to netip.AddrPort) (net.Conn, error) {
+			k := k
+			k.Dst = to
+			if d := r.elsewhere(k); d != nil {
+				return d.DialContext(ctx, network, to.String())
 			}
-			return r.opens(network, to.String())
+			return r.opens(k, to)
 		})
 	}
-	if _, known := s.Known(); !known && s.Inside && network[0] == 't' {
-		if o, ok := r.openerAt(at.Addr()).(namedOpener); ok && o.NamesAvailable() {
-			if c, err := o.OpenNamed(s.Resolver, net.JoinHostPort(s.Name, strconv.Itoa(int(at.Port())))); err == nil {
-				return newBegun(c, toOne), nil
+	if _, known := s.Known(); !known && s.Inside && !k.UDP {
+		if o, ok := r.openerAt(k, k.Dst.Addr()).(namedOpener); ok && o.NamesAvailable() {
+			if c, err := o.OpenNamed(s.Resolver, net.JoinHostPort(s.Name, strconv.Itoa(int(k.Dst.Port())))); err == nil {
+				b := newBegun(c, toOne)
+				if s.ByAddress {
+					b.known, b.other = s.WhenKnown(), func() bool { return r.elseThan(o, s, k) }
+				}
+				return b, nil
 			}
 		}
 	}
 	return toOne(ctx)
+}
+
+// elseThan says whether k, which o has opened by its name, s, goes another way by its address.
+func (r *streamRouter) elseThan(o namedOpener, s names.Stand, k flowKey) bool {
+	addrs, _ := s.Known()
+	for _, a := range addrs {
+		if standable(a) {
+			k.Dst = netip.AddrPortFrom(a, k.Dst.Port())
+			return r.elsewhere(k) != nil || r.openerAt(k, a) != any(o)
+		}
+	}
+	return false
+}
+
+// standable says whether something can be connected to at a, which a name's answer has.
+func standable(a netip.Addr) bool {
+	return a.Is4() && !a.IsUnspecified() && !names.StandIns.Contains(a)
 }
 
 // eachOf has dial try the addresses of a stand-in's name, once they are known, until one is
@@ -57,7 +80,7 @@ func (r *streamRouter) toItsName(ctx context.Context, network string, s names.St
 func eachOf(ctx context.Context, s names.Stand, port uint16, dial func(to netip.AddrPort) (net.Conn, error)) (net.Conn, error) {
 	err := errNoAddress
 	for _, a := range s.Addrs(ctx) {
-		if !a.Is4() || a.IsUnspecified() || names.StandIns.Contains(a) {
+		if !standable(a) {
 			continue
 		}
 		var c net.Conn
@@ -85,8 +108,11 @@ func (d toNames) DialContext(ctx context.Context, network, addr string) (net.Con
 
 // begun is a connection that began by a name before it was known here where that is. Where the exit
 // finds no address for it on the internet it has connected to nothing (relay.NoAddress): then it
-// begins again by the answer that the program asked for, with what was written so far.
+// begins again by the answer that the program asked for, with what was written so far. So it does where
+// other says, once that is known, that it goes another way: the program has been given nothing till then.
 type begun struct {
+	known <-chan struct{}
+	other func() bool // nil: it goes this way whatever its address is
 	again func(context.Context) (net.Conn, error)
 	ctx   context.Context
 	stop  context.CancelFunc
@@ -101,8 +127,9 @@ type begun struct {
 }
 
 const (
-	maxSent  = 64 << 10 // a program that writes more waits until it is sure
+	maxSent  = 64 << 10 // of more there is backpressure: a program that writes it waits until it is sure
 	againFor = 10 * time.Second
+	knownIn  = 2 * time.Second // what a site has said waits for its address no longer
 )
 
 func newBegun(c net.Conn, again func(context.Context) (net.Conn, error)) *begun {
@@ -117,9 +144,12 @@ func (b *begun) settle() {
 	b.once.Do(func() {
 		defer b.stop()
 		var c net.Conn
-		if _, err := b.c.Read(nil); relay.NoAddress(err) {
+		if b.isElsewhere() {
 			ctx, cancel := context.WithTimeout(b.ctx, againFor)
-			c, _ = b.again(ctx)
+			var err error
+			if c, err = b.again(ctx); err != nil {
+				c = nowhere{b.c, err}
+			}
 			cancel()
 		}
 		b.mu.Lock()
@@ -141,18 +171,52 @@ func (b *begun) settle() {
 	})
 }
 
+// nowhere is a connection that was not to be made: whoever reads is told so, and not that it is over, as it may be.
+type nowhere struct {
+	net.Conn
+	why error
+}
+
+func (c nowhere) Read([]byte) (int, error) { return 0, c.why }
+
+// isElsewhere waits until something has come of it, and says whether it is to begin again.
+func (b *begun) isElsewhere() bool {
+	if b.other == nil {
+		_, err := b.c.Read(nil)
+		return relay.NoAddress(err)
+	}
+	first, c := make(chan error, 1), b.c // which settle may have changed by the time that this begins
+	go func() { _, err := c.Read(nil); first <- err }()
+	var err error
+	came := false
+	select {
+	case err = <-first:
+		if came = true; relay.NoAddress(err) {
+			return true
+		}
+		select { // it was asked before this began, and is here as soon, or was lost on its way
+		case <-b.known:
+		case <-time.After(knownIn):
+			return false
+		case <-b.ctx.Done():
+			return false
+		}
+	case <-b.known:
+	case <-b.ctx.Done():
+	}
+	if b.ctx.Err() == nil && b.other() {
+		ferry.Cut(b.c)
+		return true
+	}
+	if !came {
+		err = <-first
+	}
+	return relay.NoAddress(err)
+}
+
 func closeWrite(c net.Conn) {
 	if half, ok := c.(interface{ CloseWrite() error }); ok {
 		_ = half.CloseWrite()
-	}
-}
-
-func (b *begun) isSure() bool {
-	select {
-	case <-b.sure:
-		return true
-	default:
-		return false
 	}
 }
 
@@ -176,11 +240,15 @@ func (b *begun) WaitRead() bool {
 
 func (b *begun) Write(p []byte) (int, error) {
 	b.mu.Lock()
-	if !b.isSure() && len(b.sent)+len(p) <= maxSent {
-		defer b.mu.Unlock()
-		b.sent = append(b.sent, p...)
-		_, _ = b.c.Write(p) // if it has failed, who reads finds why
-		return len(p), nil
+	select {
+	case <-b.sure:
+	default:
+		if len(b.sent)+len(p) <= maxSent {
+			defer b.mu.Unlock()
+			b.sent = append(b.sent, p...)
+			_, _ = b.c.Write(p) // if it has failed, who reads finds why
+			return len(p), nil
+		}
 	}
 	b.mu.Unlock()
 	<-b.sure

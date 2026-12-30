@@ -21,10 +21,13 @@ import (
 // there.
 //
 // Inside the tunnel the same holds between lanes. An address given as the
-// answer for a name that a rule sends by a lane is that lane's, against a name
+// answer for a name that a rule sends by a lane is that name's, against one
 // no rule sends anywhere in particular: that one works by any exit, while the
 // one with a rule may work by its own only. Between two lanes the later answer
 // has it: the connection an answer is asked for follows it at once.
+//
+// Where a line about who connects comes before a name's own (Rules.Open), its addresses come
+// into the tunnel whichever way it goes, for each connection to be looked at there.
 
 const (
 	routeNone   = 0
@@ -47,8 +50,10 @@ type entry struct {
 	tunnelUntil, directUntil time.Time
 	routed                   int
 	seen                     time.Time
-	lane                     string // the lane a name it answered goes by, until laneUntil
-	laneUntil                time.Time
+	held                     time.Time // until then a name that is to go through the tunnel has it, and not for a look alone
+	name                     string    // the name of a lane that it was the answer for, until nameUntil
+	lane                     string
+	nameUntil                time.Time
 }
 
 type table struct {
@@ -109,8 +114,9 @@ func (t *table) wanted(a netip.Addr, e *entry, now time.Time) int {
 // addrs, and returns the routes to change for it. A name with no verdict goes
 // wherever its address goes by itself; it is recorded only when veto is set and
 // that way is the tunnel, so that it can keep its address there against a name
-// ruled direct.
-func (t *table) learn(now time.Time, name string, verdict Verdict, veto bool, addrs []addrTTL) []change {
+// ruled direct. look has its connections come in, whichever way it goes. With a
+// lane, a connection to one of addrs is for name for as long as this holds.
+func (t *table) learn(now time.Time, name string, verdict Verdict, lane string, veto, look bool, addrs []addrTTL) []change {
 	var out []change
 	for _, at := range addrs {
 		a := at.Addr
@@ -119,10 +125,10 @@ func (t *table) learn(now time.Time, name string, verdict Verdict, veto bool, ad
 		}
 		natural := !t.direct.Contains(a) // true: through the tunnel
 		var tunnel bool
-		switch verdict {
-		case Proxy:
+		switch {
+		case verdict == Proxy || look:
 			tunnel = true
-		case Direct:
+		case verdict == Direct:
 			tunnel = false
 		default:
 			if !veto || !natural {
@@ -152,6 +158,9 @@ func (t *table) learn(now time.Time, name string, verdict Verdict, veto bool, ad
 			if until.After(e.tunnelUntil) {
 				e.tunnelUntil = until
 			}
+			if verdict != Direct && verdict != Block && until.After(e.held) {
+				e.held = until
+			}
 		} else {
 			if verdict == Direct && e.tunnelUntil.After(now) {
 				t.conflicts++
@@ -161,6 +170,12 @@ func (t *table) learn(now time.Time, name string, verdict Verdict, veto bool, ad
 			}
 		}
 		e.seen = now
+		if lane != "" {
+			if e.name != "" && e.lane != lane && e.nameUntil.After(now) {
+				t.laneConflicts++
+			}
+			e.name, e.lane, e.nameUntil = name, lane, until
+		}
 		if want := t.wanted(a, e, now); want != e.routed {
 			out = append(out, change{a, want, e.routed})
 			e.routed = want
@@ -169,35 +184,16 @@ func (t *table) learn(now time.Time, name string, verdict Verdict, veto bool, ad
 	return out
 }
 
-// place records that addrs answered a name that goes by lane: a connection to
-// one of them is then that lane's, for as long as learn holds the answer. It
-// follows learn, which has made the entries.
-func (t *table) place(now time.Time, lane string, addrs []addrTTL) {
-	if lane == "" {
-		return
+// of is the name of a lane that has a, and whether one that is to go through the tunnel does.
+func (t *table) of(a netip.Addr, now time.Time) (name string, held bool) {
+	e := t.entries[a]
+	if e == nil {
+		return "", false
 	}
-	for _, at := range addrs {
-		e := t.entries[at.Addr]
-		if e == nil {
-			continue
-		}
-		if e.lane != "" && e.lane != lane && e.laneUntil.After(now) {
-			t.laneConflicts++
-		}
-		until := now.Add(t.hold)
-		if ttl := now.Add(time.Duration(at.TTL) * time.Second); ttl.After(until) {
-			until = ttl
-		}
-		e.lane, e.laneUntil = lane, until
+	if e.nameUntil.After(now) {
+		name = e.name
 	}
-}
-
-// laneOf is the lane a connection to a goes by: "" is the exit in use.
-func (t *table) laneOf(a netip.Addr, now time.Time) string {
-	if e := t.entries[a]; e != nil && e.lane != "" && e.laneUntil.After(now) {
-		return e.lane
-	}
-	return ""
+	return name, e.held.After(now)
 }
 
 // evict makes room: what has run out goes first, then, of the addresses that

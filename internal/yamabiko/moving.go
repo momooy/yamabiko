@@ -326,7 +326,7 @@ func nodeClient(nb nodeBuild, a *net.UDPAddr, port *tunPort, keepalive time.Dura
 		// The node's wire settings are for the hop to the first relay.
 		hop, inner := nb.Cfg, nb.Cfg
 		hop.PSK = nb.Via
-		inner.MaxWire, _ = relay.CarriedSizes(nb.Cfg.MaxWire)
+		inner.MaxWire, _ = relay.CarriedSizes(nb.Cfg.MostUp())
 		return relay.NewCarriedClientVia(port, []*net.UDPAddr{a}, hop, inner, keepalive)
 	}
 	return relay.NewPacketClient(port, []*net.UDPAddr{a}, nb.Cfg, keepalive)

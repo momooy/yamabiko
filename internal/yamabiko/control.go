@@ -30,6 +30,8 @@ import (
 	"github.com/AFK-in-RL/tsubasa/relay"
 	"github.com/AFK-in-RL/tsubasa/subscribe"
 	"github.com/AFK-in-RL/tsubasa/version"
+	"github.com/AFK-in-RL/yamabiko/internal/approute"
+	"github.com/AFK-in-RL/yamabiko/internal/localtime"
 	"github.com/AFK-in-RL/yamabiko/internal/names"
 	"github.com/AFK-in-RL/yamabiko/internal/qr"
 )
@@ -273,34 +275,50 @@ func newControl(cli relay.Transport, exits []string, cfgPath string, apps *appsR
 		}
 		return m
 	}
-	// reloadNames gives the desk the rules about names in a config just
-	// written: they take effect at once. It returns what to add to the answer.
-	reloadNames := func(d *conf.Doc) string {
+	// takesRules has the run go by the rules of a config just written, at once.
+	// It returns what to add to the answer.
+	takesRules := func(d *conf.Doc) string {
 		rulesMu.Lock()
 		defer rulesMu.Unlock()
-		rules, err := nameRules(d, beside)
-		if err != nil {
-			return "; the rules about names were NOT applied: " + err.Error()
+		rs, others, err := takeRules(d, beside, apps, desk, true)
+		if apps != nil {
+			apps.scriptsAre(err)
 		}
-		select { // a list named by an address is fetched now, not at the next look
+		if err != nil {
+			return "; the rules were NOT applied: " + err.Error()
+		}
+		select { // the doorbell of the lists: one named by an address is fetched now, not at the next look
 		case listsPoke <- struct{}{}:
 		default:
 		}
 		// The lanes with the rules that name them: a lane that is new is
 		// closed until its node answers, one set to another node moves there
 		// once it does.
-		if ls, ok := cli.(interface {
-			setLanes(map[string]string, *laneRouting)
-		}); ok {
-			if lanes, routing, err := laneRoutingOf(d, desk); err == nil {
-				ls.setLanes(lanes, routing)
+		if l, ok := cli.(*liveClient); ok {
+			l.setLanes(rs.lanes, rs.routing(apps, desk))
+			if moved := apps.moved(); moved != nil {
+				l.beginAgain(moved)
 			}
 		}
-		if desk == nil || !desk.SetRules(rules) {
+		if !others {
 			return "" // the same rules: nothing to say, nothing disturbed
 		}
-		routeLists(desk)
 		return "; the rules about names took effect at once"
+	}
+	if apps != nil {
+		apps.reread = func() {
+			d, err := (*conf.Doc)(nil), error(nil)
+			if eff != nil {
+				d = eff.now()
+			} else if d, err = conf.ParseFile(cfgPath); err != nil {
+				return
+			}
+			if err = checkRules(d, beside); err != nil {
+				apps.scriptsAre(err)
+				return
+			}
+			log.Printf("yamabiko: a script of the rules is another now%s", takesRules(d))
+		}
 	}
 	// takes has the run go by a configuration that was just written, and says what came of it.
 	takes := func(w http.ResponseWriter, d *conf.Doc) string {
@@ -308,7 +326,7 @@ func newControl(cli relay.Transport, exits []string, cfgPath string, apps *appsR
 			return ""
 		}
 		if eff == nil {
-			return ": restart yamabiko to go by it" + reloadNames(d)
+			return ": restart yamabiko to go by it" + takesRules(d)
 		}
 		_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(time.Minute)) // it may be thousands of routes
 		left := eff.take(d)
@@ -319,7 +337,7 @@ func newControl(cli relay.Transport, exits []string, cfgPath string, apps *appsR
 		if left.problem != "" {
 			note += "; not as saved: " + left.problem
 		}
-		return note + reloadNames(d)
+		return note + takesRules(d)
 	}
 	writeJSON := func(w http.ResponseWriter, v any) {
 		w.Header().Set("Content-Type", "application/json; charset=utf-8")
@@ -479,16 +497,14 @@ func newControl(cli relay.Transport, exits []string, cfgPath string, apps *appsR
 				http.Error(w, err.Error(), http.StatusBadRequest)
 				return
 			}
-			d, err := conf.Parse(b)
-			if err != nil { // validate before persisting
-				http.Error(w, "invalid config: "+err.Error(), http.StatusBadRequest)
-				return
+			d, err := conf.Parse(b) // validate before persisting
+			if err == nil {
+				err = valid(d)
 			}
-			if err := valid(d); err != nil {
-				http.Error(w, "invalid config: "+err.Error(), http.StatusBadRequest)
-				return
+			if err == nil {
+				err = checkRules(d, beside)
 			}
-			if _, err := nameRules(d, beside); err != nil {
+			if err != nil {
 				http.Error(w, "invalid config: "+err.Error(), http.StatusBadRequest)
 				return
 			}
@@ -514,6 +530,44 @@ func newControl(cli relay.Transport, exits []string, cfgPath string, apps *appsR
 			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		}
 	})
+	// formed is the configuration that the fields of a form make, which it is asked to save or to try. The
+	// caller holds configMu.
+	formed := func(w http.ResponseWriter, r *http.Request) (toml string, d *conf.Doc, ok bool) {
+		no := func(code int, err error) (string, *conf.Doc, bool) {
+			http.Error(w, err.Error(), code)
+			return "", nil, false
+		}
+		b, err := readLimited(r.Body, 1<<20)
+		if err != nil {
+			return no(http.StatusBadRequest, err)
+		}
+		var f cfgFields
+		if err := decodeJSONStrict(b, &f); err != nil {
+			return no(http.StatusBadRequest, fmt.Errorf("bad JSON: %v", err))
+		}
+		existing, err := conf.ParseFile(cfgPath)
+		if err != nil {
+			return no(http.StatusInternalServerError, fmt.Errorf("read existing config: %v", err))
+		}
+		pw := existing.Str("password", "")
+		if f.Password != "" {
+			pw = f.Password
+		}
+		if f.NodeSpecs != nil {
+			f.Nodes = nodeLinks(*f.NodeSpecs, existing.Strs("nodes"), f.Nodes)
+		}
+		toml = composeTOML(f, pw)
+		if d, err = conf.Parse([]byte(toml)); err != nil {
+			return no(http.StatusInternalServerError, fmt.Errorf("composed config invalid: %v", err))
+		}
+		if err = valid(d); err == nil {
+			err = checkRules(d, beside)
+		}
+		if err != nil {
+			return no(http.StatusBadRequest, fmt.Errorf("composed config invalid: %v", err))
+		}
+		return toml, d, true
+	}
 	mux.HandleFunc("/config/fields", func(w http.ResponseWriter, r *http.Request) {
 		if cfgPath == "" {
 			http.Error(w, "no config file (started without -config)", http.StatusNotFound)
@@ -530,42 +584,10 @@ func newControl(cli relay.Transport, exits []string, cfgPath string, apps *appsR
 			f.LookCut = slices.Sorted(maps.Keys(sites.Cut()))
 			writeJSON(w, f)
 		case http.MethodPost:
-			b, err := readLimited(r.Body, 1<<20)
-			if err != nil {
-				http.Error(w, err.Error(), http.StatusBadRequest)
-				return
-			}
-			var f cfgFields
-			if err := decodeJSONStrict(b, &f); err != nil {
-				http.Error(w, "bad JSON: "+err.Error(), http.StatusBadRequest)
-				return
-			}
 			configMu.Lock()
 			defer configMu.Unlock()
-			existing, err := conf.ParseFile(cfgPath)
-			if err != nil {
-				http.Error(w, "read existing config: "+err.Error(), http.StatusInternalServerError)
-				return
-			}
-			pw := existing.Str("password", "")
-			if f.Password != "" {
-				pw = f.Password
-			}
-			if f.NodeSpecs != nil {
-				f.Nodes = nodeLinks(*f.NodeSpecs, existing.Strs("nodes"), f.Nodes)
-			}
-			toml := composeTOML(f, pw)
-			d, err := conf.Parse([]byte(toml))
-			if err != nil {
-				http.Error(w, "composed config invalid: "+err.Error(), http.StatusInternalServerError)
-				return
-			}
-			if err := valid(d); err != nil {
-				http.Error(w, "composed config invalid: "+err.Error(), http.StatusBadRequest)
-				return
-			}
-			if _, err := nameRules(d, beside); err != nil {
-				http.Error(w, "composed config invalid: "+err.Error(), http.StatusBadRequest)
+			toml, d, ok := formed(w, r)
+			if !ok {
 				return
 			}
 			if tries(w, r, []byte(toml)) {
@@ -694,12 +716,12 @@ func newControl(cli relay.Transport, exits []string, cfgPath string, apps *appsR
 		if !requireGET(w, r) {
 			return
 		}
-		m := procmatch.New()
-		if err := m.Refresh(); err != nil {
+		t, err := procmatch.New().Read()
+		if err != nil {
 			http.Error(w, "refresh process connections: "+err.Error(), http.StatusInternalServerError)
 			return
 		}
-		flows := m.All()
+		flows := t.All()
 		out := make([]connView, 0, len(flows))
 		for _, f := range flows {
 			remote := ""
@@ -882,6 +904,75 @@ func newControl(cli relay.Transport, exits []string, cfgPath string, apps *appsR
 		verdict, by := desk.Try(name)
 		writeJSON(w, map[string]string{"name": name, "verdict": verdict, "by": by})
 	})
+	// GET /route/try?host=N&addr=A&port=P&udp=1&app=X&device=D&time=21:30 (approute.Case; name= is host=): where such a
+	// connection would go, and by which rule, asking nobody. POST, with the fields of a form (/config/fields): where it
+	// would if they were saved.
+	mux.HandleFunc("/route/try", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost && !requireGET(w, r) {
+			return
+		}
+		l, ok := cli.(*liveClient)
+		if !ok || apps == nil || r.Method == http.MethodPost && cfgPath == "" {
+			http.Error(w, "this run goes by no rules", http.StatusNotFound)
+			return
+		}
+		q := r.URL.Query()
+		if q.Has("name") {
+			q.Set("host", q.Get("name"))
+			q.Del("name")
+		}
+		for word := range q {
+			if !slices.Contains(approute.CaseWords, word) {
+				http.Error(w, fmt.Sprintf("%s= says nothing of a connection; there are %s", word, strings.Join(approute.CaseWords, ", ")), http.StatusBadRequest)
+				return
+			}
+		}
+		f, known, at, err := approute.Case(func(word string) string { return strings.TrimSpace(q.Get(word)) }, localtime.Of(time.Now()))
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		rs := apps.inForce()
+		var d *conf.Doc
+		if r.Method == http.MethodPost {
+			configMu.Lock()
+			_, d, ok = formed(w, r)
+			configMu.Unlock()
+			if !ok {
+				return
+			}
+			if rs, err = readRules(d, beside, true); err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			far := l.far()
+			rs.who.Exits = func(way string) (time.Duration, bool, bool) {
+				rtt, up, _ := far.of(way)
+				return rtt, up || l.exitOf(way) == "", true // of one that is none yet it is taken that it will answer
+			}
+			if apps.asks != nil {
+				rs.who.Said = apps.asks.answer
+			}
+		}
+		way, printed := apps.try(rs, d, f, known, at)
+		exit := ""
+		switch way.To {
+		case approute.Direct, approute.Block, approute.Ask:
+		case approute.Wait:
+			way.Failed = "it waits for the first answer of a server"
+		default:
+			lane := laneOfWay(way)
+			exit = l.exitOf(lane)
+			if on := rs.lanes[lane]; d != nil && len(on) == 1 {
+				exit = on[0]
+			} else if d != nil && len(on) > 1 && !slices.Contains(on, exit) {
+				exit = "" // which is the nearest is known once it runs
+			}
+		}
+		// line is that of a script where it says so, and printed what it has printed.
+		writeJSON(w, map[string]any{"way": way.To, "by": way.By, "exit": exit, "problem": way.Failed, "line": way.Line, "at": at.Format("2006-01-02 15:04 -07:00"), "printed": append([]string{}, printed...)})
+	})
+	mux.HandleFunc("/asks", apps.asksHandler)
 	mux.HandleFunc("/service", serviceHandler)
 	meshHandlers(mux, &configMu)
 	new(afar).handle(mux)

@@ -1,7 +1,7 @@
 name: yamabiko_gui
 description: yamabiko control panel — a Flutter desktop UI for the tsubasa client.
 publish_to: 'none'
-version: 313.43.0
+version: 313.90.0
 
 environment:
   sdk: '>=3.0.0 <4.0.0'
@@ -12,6 +12,8 @@ dependencies:
   http: ^1.2.0
   launch_at_startup: ^0.5.1
   material_ui: ^1.14.0
+  tray_linux:
+    path: tray_linux
   tray_manager: ^0.5.3
   window_manager: ^0.5.2
 
@@ -24,6 +26,10 @@ flutter:
   uses-material-design: true
   assets:
     - assets/tray.ico
+    - assets/tray-ask.ico
+    - assets/tray.png # Linux
+    - assets/tray-ask.png
+    - assets/icon.png
     - assets/logo.png
     - assets/logo-night.png
     - assets/mark.png

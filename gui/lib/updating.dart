@@ -29,13 +29,15 @@ bool newer(String release, String than) {
 }
 
 /// The panel is in a release with yamabiko, and becomes another with it.
-bool panelIsReleased = Platform.isWindows || Platform.isMacOS;
+bool panelIsReleased =
+    Platform.isWindows || Platform.isMacOS || Platform.isLinux;
 
 /// Opens what is in the panel's place by now, and ends the panel; a test looks on.
 Future<void> Function() reopenPanel = () async {
   final exe = Platform.resolvedExecutable, app = exe.indexOf('.app/Contents/');
   await (app < 0
-      ? startProgram(exe, const [])
+      // On Linux one that runs would come in front, and this one end.
+      ? startProgram(exe, [if (Platform.isLinux) '--gapplication-replace'])
       : startProgram('/usr/bin/open', ['-n', exe.substring(0, app + 4)]));
   await windowManager.destroy();
 };

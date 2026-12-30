@@ -38,8 +38,8 @@ func (l *logFile) open() error {
 	if err != nil {
 		return err
 	}
-	if made {
-		conf.LikeOwner(f, filepath.Dir(l.path)) // the panel reads it, and has the user's rights
+	if made && !conf.LikeOwner(f, l.path+".old") { // the panel reads it, and has the user's rights
+		conf.LikeOwner(f, filepath.Dir(l.path))
 	}
 	fi, err := f.Stat()
 	if err != nil {

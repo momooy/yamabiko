@@ -31,10 +31,11 @@ active = "main"   # which exit to start on
 #     It is remembered in a [subscription] table the control plane writes, so
 #     fetching again replaces what it gave before and keeps nodes added by hand.
 # nodes = ["tsubasa://pw1@main.example:15300?obfs=tls#main", "tsubasa://pw2@backup.example:15300?obfs=tls#backup"]
-#     A node behind a chain of relays (tsubasa-middle) that carries the session:
-#     the address is the chain's first relay and via= the chain's password; the
-#     password before the @ stays the server's own, which no relay has. The
-#     server takes the chain's last hop at its -carry-listen.
+#     A node behind another machine of its network that hands on to it, or behind a
+#     chain of relays (tsubasa-middle): the address is that machine's, or the first
+#     relay's, and via= the password there; the password before the @ stays the
+#     server's own, which nothing on the way has. A server takes a chain's last
+#     hop at its -carry-listen.
 # nodes = ["tsubasa://pw3@relay.example:15300?obfs=tls&via=the-chains-password#main"]
 #     A node with more than one way to it: also= names further addresses of the
 #     same server, or of a host that forwards to it. The session has a path by each.
@@ -43,7 +44,8 @@ active = "main"   # which exit to start on
 # ── Transport (UDP default; fake-TCP where UDP does not get through) ────────
 transport    = "udp"        # udp | faketcp | faketcp-auto
                             # faketcp-auto: UDP, and fake-TCP where that delivers more, as a long download shows
-                            # fake-TCP is for Linux, and for Windows with WinDivert's two files beside yamabiko.exe
+                            # Either needs the server to be run with -transport auto.
+                            # fake-TCP is for Linux and macOS, and for Windows with WinDivert's two files beside yamabiko.exe
 
 # The QUIC look (UDP transport), in the obfuscation's place: set [obfs] enabled
 # to false with it. A session opens as a browser's HTTP/3 handshake to a
@@ -51,7 +53,9 @@ transport    = "udp"        # udp | faketcp | faketcp-auto
 # the server (one older than 312.25 needs -look quic and -look-site). In a share link: look=quic
 # Under transport = "faketcp" it is look = "tls": a browser's TLS handshake.
 # look      = "quic"
-# look-name = "www.example.org" # a site of your own, that serves HTTP/3; left out, one is chosen, and changed where the network cuts it off
+# look-name = "www.example.org" # a site of your own, that serves HTTP/3; left out, one is chosen, and changed where the network cuts it off.
+                            # Several, with commas: one that gets through is used
+# renew-flows = false       # with a look: where the network cuts a connection, make the session anew and do not go on by another
 
 # ── TUN interface (TUN mode) ─────────────────────────────────────────────────
 tun-addr = "10.9.0.2/24"    # this client's inner address (distinct per client); with route.ipv6 = "tunnel", its IPv6 one after a comma: "10.9.0.2/24,fd09::2/64"
@@ -61,7 +65,7 @@ mtu      = 1452             # max bytes on the wire
 # max-rate = "30M"          # this line's upload speed, if known: streams sent never go faster
                             # (downloads: the exit's own max-rate)
 # conn-window = "32M"       # how far downloads may run ahead of what is read, all together; one up to half
-                            # (a quarter of the memory limit where yamabiko is told one, as on a phone)
+                            # (a third of the memory limit where yamabiko is told one, as on a phone)
 # Resolvers handed to the TUN adapter, so names resolve through the tunnel and
 # not at whichever resolver the local network hands out. IPv4 only. Leave it out for these
 # two; `dns = []` leaves the system's DNS alone. (Windows: set on the adapter
@@ -145,32 +149,34 @@ enabled = true
 [route]
 domestic     = "cn"                       # the country that is home, by its code ("jp", "de", ...): its networks stay off the tunnel; "none" for no country
 direct       = ["192.168.0.0/16"]         # extra CIDRs to keep direct
-# Rules, on one line or several; docs/routing.md has the whole of it.
-# Rules about addresses: cidr,RANGE,direct|smart|proxy, on Windows and Linux
-# only (elsewhere yamabiko does not start with one: `direct` above keeps a
-# range off the tunnel on every system). The first that holds an address wins.
-# Not for the resolvers asked through the tunnel (dns, names.probe): a direct
-# one takes their questions out of it.
-# Rules about names: suffix|domain|keyword|list,VALUE,direct|proxy|block.
-#   suffix,example.com,direct   the name and everything under it
-#   domain,www.example.com,proxy
-#   keyword,tracker,block
-#   list,cn.txt,direct          a file of names beside this one
+# Rules, on one line or several: KIND,WHAT,WAY. From the top, the first that fits has a connection; those
+# about names and networks count as one there, and of them the closest has it. docs/routing.md has the whole of it.
+#   app,qbittorrent.exe,direct   a program, by its file name (Windows and Linux)
+#   tree,claude.exe,ask          a program and whatever it starts; ask: what it connects to for the
+#                                first time waits until you have said that it may, in the panel or by yamabiko -ask
+#   suffix,example.com,direct    the name and everything under it; domain: that name alone
+#   keyword,tracker,block        every name with the word in it
+#   cidr,203.0.113.0/24,direct   a network, and country,jp,proxy those of a country
+#   list,cn.txt,direct           the names and networks in a file beside this one, in any form lists are published in
 #   list,https://lists.example.org/ads.txt,block
-#                               the same, of a list at an address (https): yamabiko
-#                               fetches it once the tunnel is up, as any program on
-#                               this machine would, keeps the copy in fetched/ beside
-#                               this file and fetches it again when it is as old as
-#                               refresh says. A start reads the copy and waits for
-#                               nothing; until there is one the rule has no names.
-# A list may carry lines that are not names: DOMAIN-KEYWORD lines are keywords
-# of the list's rule; IP-CIDR lines, and ranges alone, are networks that go the
-# list's way (direct: a route outside the tunnel; a lane: by that lane; block:
-# dropped), the narrowest that holds an address having it; rules of other kinds
-# (IP-CIDR6, PROCESS-NAME) are passed over, with a count in the log.
-# The most specific rule about a name wins, whatever the order.
+#                                the same, of a list at an address (https): yamabiko
+#                                fetches it once the tunnel is up, as any program on
+#                                this machine would, keeps the copy in fetched/ beside
+#                                this file and fetches it again when it is as old as
+#                                refresh says. A start reads the copy and waits for
+#                                nothing; until there is one the rule has no names.
+#   geosite,netflix,proxy        a category of the community's lists, which are fetched and kept as such a list is
+#   port,22,direct               a port that is connected to, or tcp,.. and udp,..: of that alone
+#   device,192.168.1.50,proxy    a device that has this machine for its gateway (Linux)
+#   lua,app == 'chrome.exe' and udp and port == 443,block
+#                                a condition in Lua, for what takes more than one of these
+#   lua,route.lua                a file beside this one that says itself where each goes
+# The way is direct, proxy (by the exit in use), block, a lane's name (below), or an exit's own.
+# Not for the resolvers asked through the tunnel (dns, names.probe): a direct
+# range that has one takes their questions out of it.
 rules = ["suffix,baidu.com,direct", "suffix,example.com,direct"]
 # refresh    = "24h"                      # how old the copy of a list at an address may grow; "0s" fetches it once
+# geosite    = "geosite.dat"              # the file of categories, beside this one or at an address (https); left out, the community's
 # "block" (the default) routes the host's global IPv6 into the TUN and refuses
 # it there, so applications fall back to IPv4 instead of reaching IPv6
 # destinations outside the tunnel; "direct" leaves IPv6 to the physical
@@ -189,7 +195,8 @@ ipv6 = "block"
 # A lane is a name for a choice of exit. Each is set to one of the nodes, and a
 # rule above that ends in a lane's name, where it could say "proxy", sends what
 # it rules through the tunnel by that node:
-#   suffix,example.org,work     list,work.txt,work     cidr,203.0.113.0/24,work
+#   suffix,example.org,work   list,work.txt,work   cidr,203.0.113.0/24,work   app,game.exe,work
+# Set to several it goes by the nearest of them that answers.
 # Everything else goes by the node in use (`active`), as without lanes. Lanes
 # need `nodes` and the adapter (tun-addr).
 #   - A lane's node runs beside the one in use, on a session of its own: its
@@ -203,7 +210,7 @@ ipv6 = "block"
 #     restart; the connections under way finish where they are.
 # [lanes]
 # work  = "backup"
-# media = "main"
+# media = ["main", "backup"]
 
 # ── Names (adapter mode) ─────────────────────────────────────────────────────
 # yamabiko reads the DNS questions on its adapter and sends each name the way
@@ -263,14 +270,6 @@ udp = false
 # http3 = true   # let browsers use HTTP/3, which goes as UDP does. Left out, they are told that no
                  # site has it, and use TCP, where TCP goes as streams
 
-# ── Routing by application (Windows and Linux, adapter mode) ─────────────────
-[apps]
-enabled   = false           # turn it on
-smart-dns = "1.1.1.1"       # resolver beyond the tunnel that the 'smart' bucket is steered to
-direct    = ["cs2.exe"]     # bypass the tunnel, out the physical NIC
-smart     = ["chrome.exe"]  # tunnel, and resolve via smart-dns
-proxy     = ["firefox.exe"] # fully tunnelled (also the default for unlisted apps)
-
 # ── The proxy, for the devices at home ───────────────────────────────────────
 # To serve other devices (a headless box as the household's proxy), have
 # socks-listen, above, be where they reach it, e.g. "0.0.0.0:1080". It then serves this
@@ -287,3 +286,7 @@ proxy     = ["firefox.exe"] # fully tunnelled (also the default for unlisted app
 # no-key = ["192.168.1.50"]    # devices that cannot give a key: a TV, a console
 # [socks-keys]
 # phone = "yb_..."
+# A proxy that has to know a name's address itself asks this resolver for it,
+# through the tunnel:
+# [apps]
+# smart-dns = "1.1.1.1"

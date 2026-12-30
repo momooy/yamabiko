@@ -66,14 +66,16 @@ TSUBASA_PASSWORD='a long random secret' \
 ```
 
 The Windows archive has the panel, yamabiko and what they need: unpack it, open
-`yamabiko_gui.exe`, paste the link and press **Start service**. That is all;
-the rest of this section is for running it by hand.
+`yamabiko_gui.exe`, paste the link and press **Start service**. For a Linux
+desktop it is the archive that ends in `-panel`, with `yamabiko_gui` in it. That
+is all; the rest of this section is for running it by hand.
 
 A link is `tsubasa://PASSWORD@server.example:15300?obfs=tls&ip=10.9.0.0/24#home`:
 the password, with what is no letter or digit percent-encoded, the address and
 port, `obfs=tls` for the obfuscation, and a name. `ip` is the network of the
 server's clients, in which yamabiko picks itself an address, or, from a server
-without `-multi`, the one client's address (`10.9.0.2/24`). A `tsubasa-tun` before
+without `-multi`, the one client's address (`10.9.0.2/24`); from one whose tunnel
+has IPv6 as well, an IPv6 one follows it after a comma. A `tsubasa-tun` before
 310.34 has no `-link`, and the link is written by hand. The address of a
 subscription, which gives several, does as well.
 
@@ -93,6 +95,11 @@ exits    = ["home=server.example:15300"]
 tun-addr = "10.9.0.2/24"              # another on each of your devices
 control  = "unix:yamabiko.sock"       # for the panel: a file beside this one, no port
 
+[route]
+# Everything goes through the tunnel. A country's code here, "jp" say, keeps
+# that country's networks off it. Left out, this is "cn".
+domestic = "none"
+
 [fec]
 enabled = true
 
@@ -109,7 +116,9 @@ administrator rights, which creating the network adapter needs:
   `yamabiko.exe -config yamabiko.toml`, or with `-install` as well, once, to
   have it as a service that starts with Windows. One you built yourself needs
   `wintun.dll` from <https://www.wintun.net> beside it; the archive has it.
-- **Linux, FreeBSD:** `sudo yamabiko -config yamabiko.toml`
+- **Linux, FreeBSD:** `sudo yamabiko -config yamabiko.toml`, or on Linux with
+  `-install` as well, once, to have it as a service that starts with the system
+  (where systemd runs that).
 - **A router with OpenWrt**, for all devices behind it:
   [deploy/yamabiko-openwrt.md](deploy/yamabiko-openwrt.md)
 - **macOS:** `sudo yamabiko -config yamabiko.toml`, or with `-install` as
@@ -125,9 +134,9 @@ the speed.
 [When it is slow](https://github.com/AFK-in-RL/tsubasa/blob/main/docs/setups.md#when-it-is-slow)
 has the other causes.
 
-All traffic now goes through the tunnel, except domestic addresses, which stay
-on your ordinary connection (`route.domestic`), and names found to be
-served domestically (see *How names are sorted*). Without administrator rights,
+All traffic now goes through the tunnel. With a home country (`route.domestic`)
+its addresses stay on your ordinary connection, and so do names found to be
+served there (see *How names are sorted*). Without administrator rights,
 set `socks-listen = "127.0.0.1:1080"` and point applications at that proxy,
 which sends everything it is given through the tunnel. `mode = "adapter"`
 makes it the adapter again with that line left where it is. On Linux, let a UDP
@@ -137,9 +146,10 @@ faster: `sudo sysctl -w net.core.rmem_max=8388608` on the host, before it starts
 
 [Routing](docs/routing.md) says how to write what goes where.
 [`yamabiko.example.toml`](yamabiko.example.toml) lists every setting with
-comments; [deploy/yamabiko-windows.md](deploy/yamabiko-windows.md) and
-[deploy/yamabiko-macos.md](deploy/yamabiko-macos.md) have more on Windows
-and on a Mac, and `deploy/systemd/` a unit for Linux. The panel is built
+comments; [deploy/yamabiko-windows.md](deploy/yamabiko-windows.md),
+[deploy/yamabiko-macos.md](deploy/yamabiko-macos.md) and
+[deploy/yamabiko-linux.md](deploy/yamabiko-linux.md) have more on each
+system. The panel is built
 from `gui/`; see [gui/README.md](gui/README.md), which also has what a
 Mac needs to be told before it opens `Yamabiko.app`.
 
@@ -153,7 +163,7 @@ Mac needs to be told before it opens `Yamabiko.app`.
 - **The proxy is for what cannot use the adapter**: a machine without those
   rights, an application that only takes a proxy, the devices at home. It
   sends everything it is given through the tunnel. Domestic networks, the
-  sorting of names, lanes, routing by application and the gateway are the
+  sorting of names, lanes, routing by program and the gateway are the
   adapter's. Running it behind another proxy client, as that client's way
   out, is not recommended: it is not tested that way, and how it behaves
   there is not guaranteed. That client decides what goes where and answers
@@ -180,17 +190,30 @@ Mac needs to be told before it opens `Yamabiko.app`.
   built in, from the regional registries' delegations: it says who holds a
   network, not where its hosts are, so a site served from a network
   registered elsewhere goes through the tunnel unless a rule or a probe says
-  otherwise. `route.direct` does the same for ranges of your own, and
-  `route.rules` takes rules such as `cidr,203.0.113.0/24,direct` (Windows and
-  Linux).
-- **Routing by application.** With `[apps]` turned on, each application goes
-  into one of three groups: `direct` (not tunnelled), `smart` (tunnelled, and
-  its DNS goes to a resolver reached through the tunnel, `apps.smart-dns`, so
-  that names which resolve differently by region resolve as they do at the
-  server), or `proxy` (tunnelled; the default).
-- **Routing by name**, decided at the DNS question; see the next section.
+  otherwise. `route.direct` does the same for ranges of your own.
+- **One table of rules**, `route.rules`, read from the top. By name, by a list or
+  a published category of them, by network or country; by program (Windows
+  and Linux), by port, by the device behind this machine (Linux); and where
+  several things have to hold at once, by a condition in Lua, or by a script that
+  says itself where each connection goes:
+
+  ```toml
+  rules = [
+    "app,qbittorrent.exe,direct",
+    "geosite,netflix,Osaka",
+    "lua,app == 'chrome.exe' and udp and port == 443,block",
+    "lua,route.lua",
+  ]
+  ```
+
+  What fits goes direct, through the tunnel, nowhere, or by a server of its own.
+  Each is decided as early as it can be, a name at its DNS question, and once for
+  a connection. [Routing](docs/routing.md) has the whole of it. In the panel
+  they are one table, by which a connection can be tried before anything is saved;
+  and a program or a site is sent another way from its row on the Connections page.
 - **Lanes: a rule's own exit.** `[lanes]` names choices of exit, each set to
-  one of the nodes (`work = "Backup"`), and a rule that ends in a lane's
+  one of the nodes (`work = "Backup"`), or to several, of which the nearest that
+  answers is taken. A rule that ends in a lane's
   name sends what it rules through the tunnel by that node, while everything
   else goes by the node in use. Each lane's node has a session of its own,
   with its own loss measurement, error correction and paths; see *Lanes*.
@@ -203,25 +226,28 @@ Mac needs to be told before it opens `Yamabiko.app`.
   queue on one goes by another without a break.
   An IPv6 address is used where this host has IPv6 as yamabiko starts.
 - **A node behind relays, with the session still its own.** A node's link
-  may name a chain of relays (`tsubasa-middle`) in place of the server:
+  may name another machine of the server's network, which hands on to it, or a chain of relays
+  (`tsubasa-middle`), in place of the server:
   `tsubasa://own-password@relay.example:15300?via=chain-password#Home`. The
-  address is the chain's first relay and `via` the chain's password; the
+  address is that machine's, or the chain's first relay, and `via` the password there; the
   session is with the server at the chain's end, under the node's own
   password, which no relay has. The relays carry bytes they cannot read, the
   server knows the client by its own password, and TCP goes as streams end
   to end, where through relays alone it would go as packets. Each hop
   repairs its own loss and has its own look; what the link says of the wire
-  (`obfs`, `look`, `transport`) is the hop's to the first relay. The server
-  takes the chain's last hop at its `-carry-listen`. The adapter's MTU is
+  (`obfs`, `look`, `transport`) is the hop's to the first relay. A server
+  takes a chain's last hop at its `-carry-listen`; of two machines of one network
+  neither needs that. The adapter's MTU is
   then 1343 at the default `mtu`, less with a smaller one, unless `tun-mtu`
   is set. Over real paths, through a relay 160 ms round trip from both
   ends, a download ran at 45 Mbit/s this way and at 27 with the session cut
   at the relay.
 - **A choice of what carries the tunnel.** `transport = udp | faketcp |
-  faketcp-auto`: `faketcp` (Linux; Windows with WinDivert, see
+  faketcp-auto`: `faketcp` (Linux, macOS; Windows with WinDivert, see
   `deploy/yamabiko-windows.md`) gives the packets TCP headers, for networks
   that treat UDP worse than TCP or carry none, and `faketcp-auto` is UDP,
-  and fake-TCP where that delivers more. `paths = 4` uses four routes to the
+  and fake-TCP where that delivers more. For either the server has to be run with
+  `-transport auto`. `paths = 4` uses four routes to the
   server at once: TCP as streams goes by all that add something, the rest by
   those that lose least. Where the server listens on a range of ports, yamabiko
   looks for the routes that lose least, each way, by itself: nothing to set
@@ -233,7 +259,8 @@ Mac needs to be told before it opens `Yamabiko.app`.
   packet the form of a QUIC packet; `look = "tls"` over fake-TCP opens
   the flow with Chrome's TLS ClientHello. yamabiko chooses the site; where a network
   cuts one off by its name it goes on in another's, at another port of the server, and does not ask
-  for that one again for a day. `look-name = "a.site.example"` is for a site of your own. To anyone
+  for that one again for a day. `look-name = "a.site.example"` is for a site of your own, or
+  for several with commas, of which one that gets through is used. To anyone
   who probes the server it is that site; nothing is set there (one older than 312.25 needs
   `-look quic -look-site a.site.example:443`). Keep both ends up to date: up to 312.25 a server
   answers only a hello that no browser would send, so yamabiko sends it that one, and
@@ -258,7 +285,7 @@ Mac needs to be told before it opens `Yamabiko.app`.
   above; the server's `-max-rate` does the same for downloads. `conn-window`
   (32M) is how far downloads may run ahead of what applications have read, all
   together; one has up to half of it. Told a memory limit, as on a phone,
-  yamabiko takes a quarter of the limit instead.
+  yamabiko takes a third of the limit instead.
 - **A local control address.** `control = "unix:yamabiko.sock"` is a socket file
   beside the config, and there yamabiko is driven, over HTTP: `/status`, `/switch`,
   `/config`, `/names`, `/flows`, `/connections`, `/nodes`, `/subscription`,
@@ -307,7 +334,7 @@ through the tunnel. [Routing](docs/routing.md) has the rules in full: how
 one is written, which wins, the lists that are read, and what becomes of
 rules written for another client.
 
-- **Rules come first.** `route.rules` takes rules about names:
+- **Rules come first.** Those of `route.rules` about names:
   - `suffix,example.com,direct`: the name and every name under it
   - `domain,www.example.com,proxy`: that name alone
   - `keyword,tracker,block`
@@ -319,13 +346,16 @@ rules written for another client.
     (`route.refresh` names another age; `"0s"` fetches a list once); a start
     reads the copy and waits for nothing, and a copy no rule names any more
     is removed
+  - `geosite,netflix,Osaka`: a category of the community's lists, kept the same way
 
-  The most specific rule wins, whatever order the rules are written in.
+  Among these the closest wins, whatever order they are written in. Where a rule
+  about a program, a port or a device stands above them, a name is not settled at
+  its question: each connection to it is asked.
 - **A list's networks go its way too.** Lists are published with networks
   beside the names (`IP-CIDR,203.0.113.0/24`, or the range alone). Those of
   a list that goes direct get routes outside the tunnel; the rest go through
   it, by the lane the rule names where it names one, and where the rule is
-  `block` their packets are dropped. The narrowest network that holds an
+  `block` connections to them are refused. The narrowest network that holds an
   address has it, and an address rule written out (`cidr,...`) stands over a
   list's network of the same width. The routes follow the lists as they
   change; a network that already has a route of its own keeps that one.
@@ -382,8 +412,8 @@ rules written for another client.
   asked took 24 to 27 ms.
 
 `[names]` holds the resolvers asked and the network a probe asks for. The
-panel's Names page shows which way each name went and why, and saves rules
-into effect without a restart.
+panel's Names page shows which way each name went and why, and sends a site
+another way from its row, at once.
 
 **How often the probe is right.** Tried with the built-in list on 163 names
 (domestic sites, sites elsewhere, and sites elsewhere that also have servers
@@ -409,7 +439,8 @@ rules = ["suffix,example.org,work", "list,media.txt,media", "cidr,203.0.113.0/24
 ```
 
 A rule that ends in a lane's name, where it could say `proxy`, sends what it
-rules through the tunnel by the node the lane is set to.
+rules through the tunnel by the node the lane is set to. A node's own name may stand
+there too, where one rule wants one node.
 
 - **Decided at the DNS question.** A name's lane is decided where every other
   rule about names is. The question itself goes by the lane's node, so the
@@ -425,6 +456,12 @@ rules through the tunnel by the node the lane is set to.
   rule names a lane where the exit matters. A lane set to a node the
   configuration no longer has is closed in the same way, and yamabiko says so
   when it starts.
+- **Of several nodes the nearest.** `media = ["Main", "Backup"]` keeps a session with
+  each, and the lane goes by the one with the shortest round trip. It moves where
+  another is nearer by more than 10 ms, and by more than either varies, or where the
+  one in use answers no more. What is under way stays where it began. Between two
+  exits on Linux it moved within four seconds of a delay put on one, or of its
+  being cut off.
 - **Set while it runs.** `POST /switch?exit=NODE&lane=LANE`, or the choice
   beside the lane on the panel's board, sets a lane to another node. Its new
   connections go there once the node answers, those under way finish where
@@ -441,7 +478,8 @@ rules through the tunnel by the node the lane is set to.
   application with encrypted DNS of its own, an address typed in) goes by the
   node in use. An address rule can name a lane for those:
   `cidr,203.0.113.0/24,work`; so can a list with networks in it
-  (`list,media.txt,media`).
+  (`list,media.txt,media`). A rule about a program has all that it opens go by
+  a lane, whatever the names: `app,game.exe,work`.
 
 Lanes need `nodes`, each exit as a `tsubasa://` link, and the adapter: a
 configuration with `[lanes]` and `socks-listen`, or without `nodes`, is
@@ -516,8 +554,8 @@ on that lane left by the new one.
   through the tunnel, rather than by whichever the local network hands out.
   On Linux this goes through systemd-resolved. Where resolved does not manage
   DNS and the machine has a resolver of its own, as a router has, that goes on
-  answering, and what it asks others is led into the tunnel; with neither, the
-  system's resolvers stay as they are and yamabiko says so when it starts. On
+  answering, and what it asks others is led into the tunnel; with neither, as on
+  many a desktop, what its programs ask is, but for root's. On
   Windows the adapter is given the lowest interface metric so that
   its resolvers are asked first, but Windows may still ask another adapter's
   when they do not answer.
@@ -541,11 +579,11 @@ on that lane left by the new one.
   namespaces, and on Windows 11 with administrator rights: made, found in the
   system's own table, removed at stop, and removed by the next start after a
   kill.
-- **The `direct` group of per-application routing is the least proven part.**
-  The code that sends a direct flow out of the physical interface is
-  unit-tested and has not been validated against real applications with
-  administrator rights. If it cannot start, those flows go through the tunnel
-  instead of failing.
+- **Rules about who connects are tried on Linux**, between network namespaces, by
+  two exits: programs, ports, a device behind the machine and conditions in Lua, with
+  streams and with packets, and sixty connections of a program at once, TCP and UDP;
+  each went by its rule. On Windows direct ones about programs are in everyday use on
+  one machine; the others have not been tried there.
 - **The proxy can serve the devices at home.** With `socks-listen` on an
   address they reach, it serves the private networks the machine is on and
   nothing beyond them, so a headless box can be the household's proxy.
@@ -585,7 +623,7 @@ on that lane left by the new one.
 - **FreeBSD has the adapter and the proxy, not the rest.** Tested in a
   FreeBSD 14.5 virtual machine: the adapter with its split routes, their
   removal at stop and by the run after a kill, the routes for single
-  addresses that names are sorted with, and DNS. Routing by application is
+  addresses that names are sorted with, and DNS. Routing by program is
   not there (a config that asks for it is refused at start), nor the gateway
   of a home network, nor the panel. The proxy and the sorting of names run
   the code they run on Linux and were not tried end to end there. DNS is set
@@ -607,7 +645,7 @@ on that lane left by the new one.
   every route and the interface gone on exit, the routes a killed run left
   taken out by the next. Not run there: TCP through the adapter (with both
   ends on one machine it would loop), and anything by hand. There is no
-  gateway and no routing by application.
+  gateway and no routing by program.
 - **A network of one's own machines has run on Linux and on Windows.** On a Mac and
   on FreeBSD it is the same code, and nobody has run it there yet; no phone has either.
   It needs the adapter.
@@ -634,10 +672,10 @@ without cgo, this README, the changelog and the example config, with a
 `SHA256SUMS` file over the archives, and the author's signature under that;
 `deploy/build-release.sh VERSION` makes all but the signature.
 
-`cmd/` also holds three tools that are not part of an installation: `approbe`
-and `procdump` show how per-application routing sees the processes on a
-machine (read-only, no privileges), and `gencountries` regenerates the
-built-in table of each country's address ranges.
+`cmd/` also holds two tools that are not part of an installation: `procdump`
+shows which program yamabiko takes each connection of a machine to be of
+(read-only, no privileges), and `gencountries` regenerates the built-in table
+of each country's address ranges.
 
 ## Relation to tsubasa
 

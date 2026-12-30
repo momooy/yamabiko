@@ -59,6 +59,9 @@ type Options struct {
 	Rules *Rules
 	// Direct is the set of addresses the system routes outside the tunnel.
 	Direct *Set
+	// Home is what an address has to be in for its name to be one of the home
+	// country's. nil: Direct.
+	Home *Set
 	// Skip names addresses the desk must never route: the tunnel's servers
 	// and the adapter's own subnet.
 	Skip func(netip.Addr) bool
@@ -92,6 +95,9 @@ type Options struct {
 	// those names alone. Another name asked for there is one the system would have
 	// asked the machine's own resolvers for: it goes direct.
 	HostsAt func(a netip.Addr) bool
+	// Near is who may know a name that no rule is about, of the network that the machine is in, or nil: that one is asked
+	// for it then, and it goes direct.
+	Near func(name string) Resolver
 	// ServeStale keeps the answers that come through the tunnel and gives
 	// them again, until their TTL and for this long after, while a question
 	// renews them (cache.go). Zero keeps none.
@@ -236,6 +242,7 @@ type Desk struct {
 	standAt   map[netip.Addr]*stand // and by address
 	standNext uint16                // the last one's
 	stood     map[holdKey]*stand    // questions whose answers say what one stands for
+	homes     map[string]*home      // what the home country's resolvers have said for who goes direct (home.go)
 	stats     Stats
 	queue     []job
 	pending   int // route changes queued and not yet made
@@ -287,6 +294,13 @@ func New(opt Options) *Desk {
 // opt is what the desk goes by now.
 func (d *Desk) opt() *Options { return d.how.Load() }
 
+func (o *Options) home() *Set {
+	if o.Home != nil {
+		return o.Home
+	}
+	return o.Direct
+}
+
 // GoBy has the desk go by other options, from the next question on: other resolvers, another
 // country's networks to go direct. (The rules are SetRules's.) The addresses given out lately have
 // their routes as those say, at once; and what the probes found is forgotten if the options have
@@ -303,6 +317,7 @@ func (d *Desk) GoBy(next Options) {
 	d.mu.Lock()
 	d.how.Store(&both)
 	d.table.direct, d.table.skip = next.Direct, next.Skip
+	clear(d.homes)
 	if next.Findings != was.Findings {
 		clear(d.classes)
 		clear(d.sites)
@@ -366,16 +381,32 @@ func (d *Desk) againLocked(r *Rules) {
 			continue
 		}
 		verdict, rule := r.Match(t.name)
-		lane := ""
-		if verdict == Proxy {
-			lane = rule.Lane
-		}
-		one := []addrTTL{{Addr: a}}
-		d.table.learn(now, t.name, verdict, r.direct > 0, one)
-		d.table.place(now, lane, one)
+		d.learnLocked(now, t.name, verdict, rule, []addrTTL{{Addr: a}})
 	}
-	d.expireLocked(now.Add(d.table.hold))
 	d.enqueue(changed(old, d.table.entries), nil)
+}
+
+// learnLocked has addrs be the answer for name, which goes by rule, or by none, as verdict says.
+func (d *Desk) learnLocked(now time.Time, name string, verdict Verdict, rule *Rule, addrs []addrTTL) []change {
+	r, lane := d.rules.Load(), ""
+	if verdict == Proxy {
+		lane = rule.Lane
+	}
+	changes := d.table.learn(now, name, verdict, lane, r.direct > 0, verdict != Proxy && verdict != None && r.Open(name, false), addrs)
+	d.expireLocked(now.Add(d.table.hold))
+	return changes
+}
+
+// answeredInside is what the rules say of a name whose answer came through the tunnel. The question
+// for one that goes direct or is blocked is not asked there, but for one whose connections are looked at,
+// and an answer is from before the rules changed.
+func (d *Desk) answeredInside(name string) (Verdict, *Rule) {
+	r := d.rules.Load()
+	verdict, rule := r.Match(name)
+	if verdict != Proxy && !r.Open(name, false) {
+		return None, nil
+	}
+	return verdict, rule
 }
 
 // Run makes the route changes the desk decides on, in the order it decided
@@ -547,7 +578,7 @@ func (d *Desk) RouteOutbound(pkt []byte) (forward bool) {
 	}
 	if d.opt().HostsAt != nil && d.opt().HostsAt(u.Dst.Addr()) {
 		d.count(func(s *Stats) { s.Questions++; s.Direct++ })
-		d.resolve(u, q, Direct, "", false)
+		d.resolve(d.opt().Domestic, u, q, Direct, "", false)
 		return false
 	}
 	now := d.opt().Now()
@@ -590,8 +621,12 @@ func (d *Desk) question(u datagram, q question, now time.Time) (forward bool) {
 	switch verdict {
 	case Block:
 		d.count(func(s *Stats) { s.Questions++; s.Blocked++ })
+		dec := Decision{Verdict: "block", By: rule.Text}
+		if d.rules.Load().Open(q.Name, false) { // not for everybody: who connects is refused, or not
+			return d.onward(u, q, dec, now)
+		}
 		d.answer(u, reply(u.Payload, q, rcodeNXDomain))
-		d.record(now, q, Decision{Verdict: "block", By: rule.Text})
+		d.record(now, q, dec)
 		return false
 	case Direct:
 		if six {
@@ -599,11 +634,16 @@ func (d *Desk) question(u datagram, q question, now time.Time) (forward bool) {
 			return none()
 		}
 		d.count(func(s *Stats) { s.Questions++; s.Direct++ })
-		d.resolve(u, q, Direct, rule.Text, false)
+		d.resolve(d.opt().Domestic, u, q, Direct, rule.Text, false)
 		return false
 	case Proxy:
 		d.count(func(s *Stats) { s.Questions++; s.Proxy++ })
 		return d.onward(u, q, Decision{Verdict: "proxy", Lane: rule.Lane, By: rule.Text}, now)
+	}
+	if near := d.near(q.Name); near != nil {
+		d.count(func(s *Stats) { s.Questions++; s.Direct++ })
+		d.resolve(near, u, q, Direct, ofTheNetwork, false)
+		return false
 	}
 	d.mu.Lock()
 	d.stats.Questions++
@@ -623,7 +663,7 @@ func (d *Desk) question(u datagram, q question, now time.Time) (forward bool) {
 		if c.domestic {
 			d.stats.Domestic++
 			d.mu.Unlock()
-			d.resolve(u, q, None, "probe", false)
+			d.resolve(d.opt().Domestic, u, q, None, "probe", false)
 			return false
 		}
 		d.stats.Foreign++
@@ -650,7 +690,7 @@ func (d *Desk) question(u datagram, q question, now time.Time) (forward bool) {
 		if c.domestic {
 			d.stats.Domestic++
 			d.mu.Unlock()
-			d.resolve(u, q, None, "site", true)
+			d.resolve(d.opt().Domestic, u, q, None, "site", true)
 			return false
 		}
 		d.stats.Foreign++
@@ -752,14 +792,11 @@ func (d *Desk) RouteInbound(pkt []byte) (deliver bool) {
 		// Kept until it runs out, for each copy a retransmission brings back.
 		return false
 	}
-	rules := d.rules.Load() // under the lock: SetRules changes it there, with the table
-	verdict, rule := rules.Match(q.Name)
+	verdict, rule := d.answeredInside(q.Name) // under the lock: SetRules changes them there, with the table
 	dec := Decision{Asked: "tunnel"}
-	lane := ""
 	switch verdict {
-	case Proxy:
-		dec.Verdict, dec.By, dec.Lane = "proxy", rule.Text, rule.Lane
-		lane = rule.Lane
+	case Proxy, Direct, Block:
+		dec.Verdict, dec.By, dec.Lane = verdict.String(), rule.Text, rule.Lane
 	case None:
 		if d.opt().Auto && (q.Type == typeA || q.Type == typeAAAA) { // an AAAA answer is held only where its question was
 			if p := d.probes[siteOf(q.Name)]; p != nil {
@@ -774,14 +811,8 @@ func (d *Desk) RouteInbound(pkt []byte) (deliver bool) {
 				dec.Verdict, dec.By = "foreign", "site"
 			}
 		}
-	default:
-		// A name ruled direct or block is never sent through the tunnel by
-		// the desk; an answer for one is from before the rules changed.
-		verdict = None
 	}
-	changes := d.table.learn(now, q.Name, verdict, rules.direct > 0, addrs)
-	d.expireLocked(now.Add(d.table.hold))
-	d.table.place(now, lane, addrs)
+	changes := d.learnLocked(now, q.Name, verdict, rule, addrs)
 	d.noteLocked(now, q, dec, addrs, changes)
 	d.keepLocked(q, u.Payload, now)
 	if st := d.stood[key]; st != nil && st.name == q.Name && q.Type == typeA { // the application has a stand-in for it
@@ -820,7 +851,7 @@ func (d *Desk) ask(name string) (domestic, known bool) {
 		return false, false
 	}
 	for _, a := range addrs {
-		if d.opt().Direct.Contains(a.Addr) {
+		if d.opt().home().Contains(a.Addr) {
 			return true, true
 		}
 	}
@@ -927,7 +958,7 @@ func (d *Desk) probe(site, name string) {
 			d.answer(w.from, reply(w.query, w.q, rcodeOK))
 		case known && domestic:
 			// The domestic resolvers answer it; what the tunnel said is dropped.
-			d.resolve(datagram{Src: w.from.Src, Dst: w.from.Dst, Payload: w.query}, w.q, None, by, by == "site")
+			d.resolve(d.opt().Domestic, datagram{Src: w.from.Src, Dst: w.from.Dst, Payload: w.query}, w.q, None, by, by == "site")
 		case w.resp != nil:
 			if d.RouteInbound(w.resp) { // sorted now: this reads it and lets it go
 				_ = d.opt().ToApp(w.resp)
@@ -945,7 +976,17 @@ func (d *Desk) settledLocked(key holdKey, name string) {
 	d.expireLocked(until)
 }
 
-// resolve gets a question answered by the domestic resolvers and gives the
+// ofTheNetwork is why a name goes direct that Near has somebody for.
+const ofTheNetwork = "a name of this network's own"
+
+func (d *Desk) near(name string) Resolver {
+	if near := d.opt().Near; near != nil {
+		return near(name)
+	}
+	return nil
+}
+
+// resolve gets a question answered by from, the domestic resolvers or a network's own (Near), and gives the
 // application the answer, after the routes it calls for are made. u.Payload is
 // copied: the caller's packet is free to be reused.
 //
@@ -954,7 +995,7 @@ func (d *Desk) settledLocked(key holdKey, name string) {
 // goes: a site served domestically may still have a name that is not, and a domestic
 // resolver may answer some names with addresses that are not theirs. If the probe
 // finds it foreign, the question is asked through the tunnel instead.
-func (d *Desk) resolve(u datagram, q question, verdict Verdict, by string, provisional bool) {
+func (d *Desk) resolve(from Resolver, u datagram, q question, verdict Verdict, by string, provisional bool) {
 	u.Payload = append([]byte(nil), u.Payload...)
 	select {
 	case d.workers <- struct{}{}:
@@ -971,7 +1012,7 @@ func (d *Desk) resolve(u datagram, q question, verdict Verdict, by string, provi
 			dec.Verdict = "domestic"
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), answerTimeout)
-		resp, err := d.opt().Domestic.Exchange(ctx, u.Payload)
+		resp, err := from.Exchange(ctx, u.Payload)
 		cancel()
 		if err != nil && d.opt().Tunnel != nil {
 			// The resolvers outside did not answer. Through the tunnel the name
@@ -990,7 +1031,7 @@ func (d *Desk) resolve(u datagram, q question, verdict Verdict, by string, provi
 			return
 		}
 		_, _, _, _, addrs, _ := parseResponse(resp) // Exchange has checked it is the answer
-		if provisional && q.Type == typeA && dec.Asked == "domestic" && !anyIn(d.opt().Direct, addrs) {
+		if provisional && q.Type == typeA && dec.Asked == "domestic" && !anyIn(d.opt().home(), addrs) {
 			domestic, known := d.ask(q.Name)
 			d.mu.Lock()
 			d.stats.Rechecked++
@@ -1011,16 +1052,16 @@ func (d *Desk) resolve(u datagram, q question, verdict Verdict, by string, provi
 			}
 		}
 		d.mu.Lock()
-		rules := d.rules.Load()
-		if verdict == Direct {
+		var rule *Rule
+		if verdict == Direct && by != ofTheNetwork {
 			// The rules may have changed while the resolvers were asked: a
 			// name no longer ruled direct gets no route out of the tunnel.
-			if v, _ := rules.Match(q.Name); v != Direct {
+			var v Verdict
+			if v, rule = d.rules.Load().Match(q.Name); v != Direct {
 				verdict = None
 			}
 		}
-		changes := d.table.learn(now, q.Name, verdict, rules.direct > 0, addrs)
-		d.expireLocked(now.Add(d.table.hold))
+		changes := d.learnLocked(now, q.Name, verdict, rule, addrs)
 		d.noteLocked(now, q, dec, addrs, changes)
 		d.enqueue(changes, func() { d.answer(u, resp) })
 		d.mu.Unlock()
@@ -1203,7 +1244,43 @@ func (d *Desk) LaneOf(addr netip.Addr) string {
 	if st := d.standAt[addr.Unmap()]; st != nil {
 		return d.LaneOfName(st.name)
 	}
-	return d.table.laneOf(addr.Unmap(), d.opt().Now())
+	name, _ := d.table.of(addr.Unmap(), d.opt().Now())
+	return d.LaneOfName(name)
+}
+
+// For is what a connection to an address is taken to be for.
+type For struct {
+	Name   string     // "" where none is known
+	Addr   netip.Addr // where that is: the zero one for a stand-in whose name has no answer yet
+	Home   bool       // the name was sorted as one of the home country's
+	Shared bool       // a name that is to go through the tunnel has the address too
+	Out    bool       // the system sends what is for it outside, but for that of a device (netcfg.LeadIn)
+}
+
+// At is what one to addr is for. It is a monitor, and may be asked under any lock: nobody is told of it.
+func (d *Desk) At(addr netip.Addr) (f For) {
+	addr = addr.Unmap()
+	now := d.opt().Now()
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if StandIns.Contains(addr) {
+		if st := d.standAt[addr]; st != nil {
+			if f.Name = st.name; st.said.isKnown() && len(st.said.addrs) > 0 {
+				f.Addr = st.said.addrs[0]
+			}
+		}
+		return f
+	}
+	f.Addr = addr
+	if f.Name, f.Shared = d.table.of(addr, now); f.Name == "" {
+		f.Name = d.told[addr].name
+	}
+	c, ok := d.sorted(d.classes, f.Name, now)
+	if !ok {
+		c, ok = d.sorted(d.sites, siteOf(f.Name), now)
+	}
+	f.Home, f.Out = ok && c.domestic, d.outsideLocked(addr)
+	return f
 }
 
 // LaneOfName is the lane that a rule gives name; "" is the exit in use.
@@ -1226,12 +1303,17 @@ func (d *Desk) DropAnswers() {
 	}
 }
 
-// Net is the rule of the narrowest network a list holds for addr, and how
-// many bits long that network is; nil for none.
-func (d *Desk) Net(addr netip.Addr) (*Rule, int) { return d.rules.Load().Net(addr) }
+// Closest is Rules.Closest of the rules in force.
+func (d *Desk) Closest(name string, addr netip.Addr, home bool) (*Rule, int) {
+	return d.rules.Load().Closest(name, addr, home)
+}
 
-// Networks are the lists' networks by the route each needs (Rules.Networks).
-func (d *Desk) Networks() (outside, inside []netip.Prefix) { return d.rules.Load().Networks() }
+// NetOut says whether a network of the rules has addr, and whether that is routed outside the tunnel.
+func (d *Desk) NetOut(addr netip.Addr) (out, has bool) {
+	r := d.rules.Load()
+	rule := r.Net(addr)
+	return rule != nil && r.out(rule), rule != nil
+}
 
 // Try says which way name would go and why, without asking anyone: the rule
 // that names it, or how a probe sorted it, or neither.
@@ -1240,6 +1322,14 @@ func (d *Desk) Try(name string) (verdict, by string) {
 	if v, rule := d.rules.Load().Match(name); v != None {
 		return v.String(), rule.Text
 	}
+	if d.near(name) != nil {
+		return Direct.String(), ofTheNetwork
+	}
+	return d.Found(name)
+}
+
+// Found is Try whatever the rules say.
+func (d *Desk) Found(name string) (verdict, by string) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	now := d.opt().Now()

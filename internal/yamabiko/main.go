@@ -7,7 +7,7 @@
 // path's drop window, recovering loss with FEC), and keeps domestic addresses
 // (a built-in list) on the direct path while sending everything else through
 // the tunnel — so routing
-// "just works" for the common case. Rules by application and by name refine
+// "just works" for the common case. Rules by program and by name refine
 // it (see the README).
 //
 // Linux (/dev/net/tun) and Windows (Wintun) are supported; needs root on Linux
@@ -32,20 +32,20 @@ import (
 	"os/signal"
 	"path/filepath"
 	"runtime"
-	"runtime/debug"
 	"slices"
 	"strings"
 	"syscall"
 
 	"github.com/AFK-in-RL/tsubasa/anew"
 	"github.com/AFK-in-RL/tsubasa/conf"
+	"github.com/AFK-in-RL/tsubasa/memory"
 	"github.com/AFK-in-RL/tsubasa/netcfg"
 	"github.com/AFK-in-RL/tsubasa/netstack"
 	"github.com/AFK-in-RL/tsubasa/relay"
 	"github.com/AFK-in-RL/tsubasa/subscribe"
 	"github.com/AFK-in-RL/tsubasa/tun"
 	"github.com/AFK-in-RL/tsubasa/version"
-	"github.com/AFK-in-RL/yamabiko/internal/flows"
+	"github.com/AFK-in-RL/yamabiko/internal/approute"
 	"github.com/AFK-in-RL/yamabiko/internal/names"
 )
 
@@ -62,12 +62,12 @@ var knownKeys = map[string]bool{
 	"cc.compete":   true, // read and not used: the panel wrote it into every file, until the rate control that had it was replaced
 	"obfs.enabled": true, "obfs.prefix": true,
 	"look": true, "look-name": true,
-	"route.china-direct": true, "route.domestic": true, "route.direct": true, "route.rules": true, "route.refresh": true, "route.ipv6": true, "route.split": true,
+	"route.china-direct": true, "route.domestic": true, "route.direct": true, "route.rules": true, "route.refresh": true, "route.geosite": true, "route.ipv6": true, "route.split": true,
 	"dns":          true,
 	"apps.enabled": true, "apps.smart-dns": true,
 	"apps.direct": true, "apps.smart": true, "apps.proxy": true,
 	"transport": true, "tcp-sni": true, "tcp-insecure": true, // the last two of the TCP channel that is gone: passed over
-	"mode": true, "let-in": true, "socks-listen": true, "reorder": true, "reorder-hold": true, "reorder-depth": true, "paths": true,
+	"mode": true, "let-in": true, "socks-listen": true, "reorder": true, "reorder-hold": true, "reorder-depth": true, "paths": true, "renew-flows": true,
 	"subscription.url": true, "subscription.updated": true, "subscription.nodes": true,
 	"names.enabled": true, "names.auto": true, "names.domestic": true, "names.probe": true, "names.subnet": true,
 	"names.remember": true, "names.serve-stale": true, "names.at-once": true,
@@ -91,37 +91,21 @@ type prepared struct {
 	active          string // the exit to begin with, by name; "": none
 }
 
-// sendBufferFor is how many bytes a stream may hold unsent in a process whose
-// runtime was told to keep within limit bytes of memory (math.MaxInt64: it
-// was told nothing). A phone's VPN service is told, because the system stops
-// one that holds too much, and GOMEMLIMIT tells any run. An upload is written
-// faster than the path carries, so each stream that uploads holds as much
-// as it may: 8 MB by the stream layer's own setting, which 0 leaves in place.
-// Here it is a thirty-second of the limit, so that eight uploads at once
-// hold a quarter of it between them, and never less than the 64 kB the
-// stream layer is tested with. The rate does not pay for it: over a
-// simulated path of 100 Mbit/s and 160 ms, 96 MB went in 9.2 s with 64 kB,
-// with 1.1 MB and with 8 MB alike.
-func sendBufferFor(limit int64) int {
-	const own = 8 << 20
-	if limit/32 >= own {
-		return 0
-	}
-	return int(max(limit/32, 64<<10))
-}
-
-// connWindowFor is how far ahead of what is read the streams of a stream
-// connection may be sent, all together, in a process told to keep within
-// limit bytes (see sendBufferFor): a quarter of the limit, where that is
-// less than the stream layer's own 32 MB (0 leaves it), and never less than
+// connWindowFor is how far ahead of what is read, which is their credit
+// return, the streams of a stream connection may be sent, all together, in a
+// process whose runtime was told to keep within limit bytes of memory (a phone's VPN service
+// is, because the system stops one that holds too much, and GOMEMLIMIT tells any run;
+// math.MaxInt64: it was told nothing): a third of the
+// limit, where that is less than the stream layer's own 32 MB (0 leaves it), and never less than
 // the least a configuration may set. Downloads run ahead of their readers
-// by up to that much, half of it each at the most.
+// by up to that much, half of it each at the most, or three quarters where
+// memory is short, and by no more than there is room for (memory.Room).
 func connWindowFor(limit int64) uint64 {
 	const own = 32 << 20
-	if limit/4 >= own {
+	if limit/3 >= own {
 		return 0
 	}
-	return uint64(max(limit/4, 256<<10))
+	return uint64(max(limit/3, 256<<10))
 }
 
 // cardOf puts the scorecards of the session with a node in the log, which is
@@ -222,6 +206,7 @@ func prepare(doc *conf.Doc, verbose bool) (*prepared, error) {
 		ReorderHold: doc.Dur("reorder-hold", 0), ReorderDepth: doc.Int("reorder-depth", 0),
 		Paths:     doc.Int("paths", 1),
 		Hop:       hop,
+		NoRenew:   !doc.Bool("renew-flows", true),
 		Rests:     doc.Bool("streams.tcp", true), // no TCP goes as packets, and nobody asks for a UDP flow of ours
 		BlockIPv6: blockIPv6(doc),
 		Transport: relayTransportForYamabiko(tp),
@@ -229,11 +214,11 @@ func prepare(doc *conf.Doc, verbose bool) (*prepared, error) {
 		News: &sessionNews, Hellos: &hellos, Sites: &sites,
 	}
 	cfg.Measure = cfg.CC || cfg.Autotune > 0 || cfg.Report > 0
-	// A process told how much memory to keep within holds less of what its
-	// streams have not sent: see sendBufferFor.
-	cfg.StreamSendBuffer = sendBufferFor(debug.SetMemoryLimit(-1))
+	if memory.Short() {
+		cfg.StreamRoom = memory.Room
+	}
 	if cfg.ConnWindow = connWindow; connWindow == 0 {
-		cfg.ConnWindow = connWindowFor(debug.SetMemoryLimit(-1))
+		cfg.ConnWindow = connWindowFor(memory.Limit())
 	}
 	cfg.Calib.DiscoverMTU = doc.Bool("pmtu", true)
 	if verbose || doc.Bool("verbose", false) {
@@ -306,6 +291,7 @@ func Main() {
 	first := flag.Bool("init", false, "write a first configuration to the file -config names, from what is given on standard input: the links of servers (tsubasa://…), or the address of a subscription, or nothing, for a machine that is to have no exit. A file that is there is left as it is")
 	home := flag.String("home", domesticNone, "with -init: the country whose networks stay outside the tunnel, by its code")
 	gateway := flag.Bool("gateway", false, "with -init: this machine is a router, or to be one for the devices at home ([gateway])")
+	answers := flag.Bool("ask", false, "answer here, in this terminal, what the yamabiko that runs with this config asks: whether a program may connect to a site, where a rule has that asked first (WAY ask)")
 	join := flag.Bool("join", false, "have the yamabiko that runs with this config come into a network of your machines, by the invitation given on standard input; the panel on another of them can then drive it")
 	service := serviceFlags()
 	flag.Parse()
@@ -365,6 +351,13 @@ func Main() {
 		}
 		return
 	}
+	if *answers {
+		if err := askHere(path, os.Stdin, os.Stdout); err != nil {
+			fmt.Fprintf(os.Stderr, "yamabiko: %v\n", err)
+			os.Exit(1)
+		}
+		return
+	}
 	if *newKey != "" {
 		if err := newSocksKey(path, *newKey); err != nil {
 			log.Fatalf("yamabiko: -new-key: %v", err)
@@ -382,6 +375,7 @@ func Main() {
 		return
 	}
 	if *checkOnly {
+		deriveKey = func(string) []byte { return relay.NoClients() } // any password has one, and what runs may have the processor busy
 		doc, err := conf.ParseFile(path)
 		if err == nil {
 			_, err = prepare(doc, false)
@@ -512,14 +506,19 @@ func run(path string, verbose bool) {
 		return s, ok
 	}
 
-	apps := &appsRouter{open: func() (*netstack.Engine, error) {
+	apps := &appsRouter{run: ctx, own: func(a netip.Addr) bool { return a == own4.Addr() || a == own6.Addr() }, self: uint32(os.Getpid()), asks: openAsks(askedFile(path))}
+	apps.view, apps.outside = view, bookedDialer{homeward{toNames{outside, stands}, apps}, view, netstack.Source, apps.beside}
+	apps.open = func() (*netstack.Engine, error) {
 		if physIdx <= 0 {
 			return nil, errors.New("no physical interface found")
 		}
-		return netstack.New(uint32(mtu), bookedDialer{toNames{outside, stands}, view, netstack.Source, func(string) flows.Way { return flows.Way{} }}, toDevice)
-	}}
+		return netstack.New(uint32(mtu), asksFirst{apps.outside, apps, approute.Direct}, toDevice)
+	}
 	defer apps.Close()
-	begin(func(d *conf.Doc) error { return apps.goBy(ctx, d) }, ofApps...)
+	rs, err := readRules(doc, path, true)
+	if err != nil {
+		anew.Fatalf("yamabiko: %v", err)
+	}
 
 	// What the split routes keep outside the tunnel, and the names desk leaves
 	// alone: the exits, or every node that resolves now, by each of its ways. One
@@ -530,10 +529,6 @@ func run(path string, verbose bool) {
 	}
 	servers := newAddrSet(pinned)
 	cfg.Servers = servers.has
-	// Split tunnel: the domestic networks and the config's own stay direct;
-	// everything else goes through the tunnel.
-	directOf := func(d *conf.Doc) []string { return append(domesticCIDRs(d), d.Strs("route.direct")...) }
-
 	// New TCP connections bound for the tunnel go as streams when the exit
 	// takes them: a userspace stack ends them here and the exit opens its own.
 	// streams.tcp / streams.udp: false keeps TCP / UDP in the tunnel as packets,
@@ -552,6 +547,7 @@ func run(path string, verbose bool) {
 	var waitDesk = func() {}
 	var cache *namesCache
 	var hosts *netcfg.HostRoutes
+	var near func(name string) names.Resolver
 	deskOf := func(d *conf.Doc, rules *names.Rules) (p deskParts, err error) {
 		nc, err := parseNamesConfig(d)
 		if err != nil {
@@ -560,70 +556,67 @@ func run(path string, verbose bool) {
 		if nc.SystemDomestic {
 			nc.Domestic = systemDomestic(physIdx, physName)
 		}
+		if to := dnsOrNone(d); len(to) > 0 && !slices.ContainsFunc(to, netip.Addr.IsPrivate) { // that of another network knows the names of that
+			p.near = near
+		}
 		return deskParts{
-			cfg: nc, rules: rules, direct: directOf(d), refuse6: blockIPv6(d), carry6: carryIPv6(d),
+			near: p.near,
+			cfg:  nc, rules: rules, direct: outsideNets(d), home: homeNets(d), refuse6: blockIPv6(d), carry6: carryIPv6(d),
 			skip: append(resolverAddrs(nc.Domestic, nc.Probe), dnsOrNone(d)...), server: servers.has,
 			physIndex: physIdx, physName: physName, out: routes.Out, domesticDial: outside.DialContext,
 			write: toDevice, hosts: hosts, logf: log.Printf,
 			byName: func(from netip.Addr, lane string, resolver netip.Addr) bool {
 				// (Another machine may ask here and go out by itself.)
-				return from == own4.Addr() && slices.Contains(dnsOrNone(d), resolver) && streams.takesNames(lane) && !apps.has(names.StandIns.Addr())
+				return from == own4.Addr() && slices.Contains(dnsOrNone(d), resolver) && streams.takesNames(lane) && !apps.asksWhere()
 			},
 			ask: streams.askFor,
 		}, nil
 	}
 	if doc.Bool("names.enabled", true) {
-		rules, err := nameRules(doc, path)
-		if err != nil {
-			anew.Fatalf("yamabiko: %v", err)
-		}
 		hosts = routes.Hosts() // which a move to a new node shares
-		p, err := deskOf(doc, rules)
+		near = nearOf(domesticNow(plainResolvers(machineResolvers(physIdx, physName)), routes.Out), outside.DialContext)
+		p, err := deskOf(doc, rs.where)
 		if err == nil {
 			desk, err = newDesk(p)
 		}
 		if err != nil {
 			anew.Fatalf("yamabiko: names: %v", err)
 		}
-		view.desk = desk
-		streams.stand, streams.system = desk.Stand, &net.Dialer{}
-		streams.elsewhere = func(a netip.Addr) bool { return desk.Outside(a) || apps.has(a) }
-		cacheData, cacheKeyPath := cachePaths(dev.Name())
-		cache = openNamesCache(desk, p.cfg, p.direct, startExits(doc, exitNames), cacheData, cacheKeyPath)
-		waitDesk = runDesk(ctx, desk, hosts, cache)
-		log.Printf("yamabiko: names desk ON — %d rules, domestic %v, %s, tunnel answers kept %v past their TTL",
-			rules.Len(), p.cfg.Domestic, p.cfg.probing(), p.cfg.ServeStale)
-	}
-	defer func() { stop(); waitDesk() }()
-	eff.has(func(d *conf.Doc) error {
-		if desk == nil {
+		view.desk, apps.desk = desk, desk
+		streams.stand = desk.Stand
+		streams.elsewhere = func(k flowKey) netstack.Dialer {
+			if desk.Outside(k.Dst.Addr()) {
+				return &net.Dialer{} // as the system opens a program's
+			} else if w, _ := apps.way(k); w.To == approute.Direct {
+				return outside
+			}
 			return nil
 		}
-		p, err := deskOf(d, nil)
-		if err != nil {
-			return err
-		}
-		opt, err := deskOptions(p)
-		if err != nil {
-			return err
-		}
-		cache.of(cacheFingerprint(p.cfg, p.direct))
-		desk.GoBy(opt)
-		return nil
-	}, ofDesk...)
+		cacheData, cacheKeyPath := cachePaths(dev.Name())
+		cache = openNamesCache(desk, p.cfg, p.home, startExits(doc, exitNames), cacheData, cacheKeyPath)
+		waitDesk = runDesk(ctx, desk, hosts, cache)
+		log.Printf("yamabiko: names desk ON — %d rules, domestic %v, %s, tunnel answers kept %v past their TTL",
+			rs.where.Len(), p.cfg.Domestic, p.cfg.probing(), p.cfg.ServeStale)
+	}
+	defer func() { stop(); waitDesk() }()
+	rs.say()
+	if err := apps.goBy(rs, doc.Bool("gateway.enabled", false), false); err != nil {
+		anew.Fatalf("yamabiko: %v", err)
+	}
+	eff.has(deskGoesBy(desk, cache, deskOf), ofDesk...)
 
 	begin(streams.goBy, ofStreams...)
-	streamEngine, err := netstack.New(uint32(mtu), bookedDialer{streams, view, netstack.Source, streams.wayTo}, toDevice)
+	streams.asked, apps.inside = apps.asksAbout, bookedDialer{streams, view, netstack.Source, streams.wayTo}
+	streamEngine, err := netstack.New(uint32(mtu), asksFirst{apps.inside, apps, approute.Proxy}, toDevice)
 	if err != nil {
 		anew.Fatalf("yamabiko: stream engine: %v", err)
 	}
 	streams.engine = streamEngine
 	go streamEngine.Run(ctx)
 	defer streamEngine.Close()
-	// The desk sees a question before the per-application engine may steer it,
-	// and an answer after the engine has undone that; the streams take what
-	// both leave for the tunnel, and what of the rest is for a stand-in goes to
-	// its name (names.Packets).
+	// The desk reads a question first; what a rule has go direct leaves next;
+	// the streams take what both leave for the tunnel, and what of the rest is
+	// for a stand-in goes to its name (names.Packets).
 	routers := relay.Routers{}
 	node := newMeshNode(ctx, doc, path, dev.Name(), relay.Adapter{Addr: own4.Addr(), MTU: mtu, Write: toDevice}, cfg)
 	node.by = machineResolvers(physIdx, physName)
@@ -652,6 +645,7 @@ func run(path string, verbose bool) {
 	// to another exit or node leaves the connections under way on the client
 	// they began on (tunMux, liveClient).
 	mux = newTunMux(relay.TunPacketIO(dev, cfg))
+	apps.handsOn(routers[len(streams.before):], mux.send, mux)
 	go func() {
 		if err := mux.Run(ctx); err != nil && ctx.Err() == nil {
 			thisRun.Now(fmt.Sprintf("reading %s: %v", dev.Name(), err)) // without it nothing gets out
@@ -697,21 +691,7 @@ func run(path string, verbose bool) {
 	node.start()
 	defer node.stop()
 	live.goOutBy(node)
-	// Lanes: each is set to a node whose client runs beside the active
-	// one, and a rule that names a lane sends its names there. Without
-	// lanes the desk's lists may still name networks to refuse.
-	lanes, routing, _ := laneRoutingOf(doc, desk) // validated at startup
-	if len(lanes) > 0 && desk == nil && len(routing.nets) == 0 {
-		log.Print("yamabiko: [lanes]: names are not read (names.enabled = false) and no address rule names a lane: nothing goes by one")
-	}
-	if desk != nil {
-		live.moved = func(string) { desk.DropAnswers() } // asked from the lane's old exit
-	}
-	live.setLanes(lanes, routing)
-	mux.Place(live.place)
-	for _, name := range laneNames(lanes) {
-		log.Printf("yamabiko: lane %q is set to %q", name, lanes[name])
-	}
+	live.beginBy(rs, apps, desk)
 	// The control plane answers before the first session is up: an exit that
 	// does not answer is then said, and another can be chosen.
 	if addr := controlOf(doc); addr != "" {
@@ -740,35 +720,40 @@ func run(path string, verbose bool) {
 	begin(setMetrics, "metrics")
 	// Existing on-link routes (LAN, the tun subnet) are more specific than the
 	// tunnel's /1 halves, so they keep working untouched.
-	var ranges *netcfg.RangeRoutes
+	ranges, split := routes.Ranges(), false
 	defer routes.Close()
 	begin(func(d *conf.Doc) error {
-		direct := directOf(d)
-		if ranges != nil {
+		direct := outsideNets(d)
+		if split {
 			if err := routes.Direct(direct); err != nil {
 				return err
 			}
-		} else if err := routes.Split(direct, pinned); err != nil {
-			return fmt.Errorf("split-route setup: %v", err)
+		}
+		// The networks of the rules have routes of their own beside these, set again whenever the rules
+		// or a list change. They are there before the tunnel is the way of all else.
+		rulesMu.Lock()
+		defer rulesMu.Unlock()
+		held := &listRouting{routes: ranges, direct: map[netip.Prefix]bool{}, through: throughResolvers(d), inside: []netip.Prefix{names.StandIns}}
+		for _, net := range direct {
+			held.direct[netip.MustParsePrefix(net).Masked()] = true // validated
+		}
+		listRoutes.Store(held)
+		routeLists(apps.inForce().where)
+		if !split {
+			if err := routes.Split(direct, pinned); err != nil {
+				return fmt.Errorf("split-route setup: %v", err)
+			}
 		}
 		home, _ := domesticOf(d)
 		log.Printf("yamabiko: split tunnel up — %d direct CIDRs (domestic: %s), default via %s", len(direct), home, dev.Name())
-		if ranges == nil {
+		if !split {
+			split = true
 			if desk != nil {
 				desk.TunnelUp()
 			}
 			for _, a := range pinned {
 				logWirePath(cfg.Control, a, dev.Name())
 			}
-			ranges = routes.Ranges()
-		}
-		if desk != nil {
-			// The networks of the lists have routes of their own beside these,
-			// set again whenever a list changes.
-			rulesMu.Lock()
-			defer rulesMu.Unlock()
-			listRoutes.Store(&listRouting{routes: ranges, through: throughResolvers(d), inside: []netip.Prefix{names.StandIns}})
-			routeLists(desk)
 		}
 		return nil
 	}, ofRoutes...)
@@ -826,7 +811,7 @@ func run(path string, verbose bool) {
 		return nil
 	}, "dns")
 	if desk != nil {
-		go keepLists(ctx, listKeeper{cfgPath: path, desk: desk}) // lists named by their addresses, fetched now that names resolve
+		go keepLists(ctx, listKeeper{cfgPath: path, desk: desk, apps: apps}) // lists named by their addresses, fetched now that names resolve
 	}
 	// A gateway for the devices at home: those that use this machine as their
 	// gateway go into the tunnel, or out directly, as this machine's own
@@ -835,7 +820,7 @@ func run(path string, verbose bool) {
 		if !d.Bool("gateway.enabled", false) {
 			return nil, nil
 		}
-		undo, err := setupLANGateway(d, dev.Name(), tunAddr, desk, routes.Out)
+		undo, err := setupLANGateway(d, dev.Name(), tunAddr, desk, apps, routes.Out)
 		if err != nil {
 			return nil, fmt.Errorf("gateway: %v", err)
 		}

@@ -3,10 +3,13 @@
 package yamabiko
 
 import (
+	"context"
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"net"
 	"net/netip"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -54,7 +57,20 @@ func domesticOf(d *conf.Doc) (string, error) {
 // beside the tunnel, in the clear and unseen by the names desk.
 func domesticCIDRs(d *conf.Doc) []string {
 	home, _ := domesticOf(d) // validated at startup
-	return carve(countries.CIDRs(home), throughResolvers(d))
+	return cidrsOf(without(prefixesOf(countries.CIDRs(home)), alone(throughResolvers(d))))
+}
+
+// homeNets is what an address has to be in for its name to be a domestic one: the home country's networks,
+// and the config's own that go direct.
+func homeNets(d *conf.Doc) []string { return append(domesticCIDRs(d), d.Strs("route.direct")...) }
+
+// outsideNets is what of those the system sends outside the tunnel: all, but where the rules have the
+// country's come in (homeComesIn).
+func outsideNets(d *conf.Doc) []string {
+	if homeComesIn(d) {
+		return d.Strs("route.direct")
+	}
+	return homeNets(d)
 }
 
 // throughResolvers are the resolvers that are asked through the tunnel.
@@ -63,41 +79,18 @@ func throughResolvers(d *conf.Doc) []netip.Addr {
 	if nc, err := parseNamesConfig(d); err == nil {
 		through = append(through, resolverAddrs(nc.Probe)...)
 	}
-	if a, err := netip.ParseAddr(strings.TrimSpace(d.Str("apps.smart-dns", "1.1.1.1"))); err == nil {
-		through = append(through, a)
-	}
 	return through
 }
 
-// carve is the networks of cidrs without the addresses of out: a network
-// that holds one is cut into those beside it.
-func carve(cidrs []string, out []netip.Addr) []string {
-	for _, a := range out {
-		for i, s := range cidrs {
-			p, err := netip.ParsePrefix(s)
-			if err != nil || !a.Is4() || !p.Contains(a) {
-				continue
-			}
-			var beside []string
-			for _, b := range besides(p, a) {
-				beside = append(beside, b.String())
-			}
-			cidrs = append(append(append([]string{}, cidrs[:i]...), beside...), cidrs[i+1:]...)
-			break
-		}
-	}
-	return cidrs
-}
-
-// besides are the networks p is cut into to leave the IPv4 address a out.
-func besides(p netip.Prefix, a netip.Addr) []netip.Prefix {
+// besides are the IPv4 networks p is cut into to leave q out, which is in it.
+func besides(p, q netip.Prefix) []netip.Prefix {
 	var out []netip.Prefix
-	for p = p.Masked(); p.Bits() < 32; {
+	for p = p.Masked(); p.Bits() < q.Bits(); {
 		lo := netip.PrefixFrom(p.Addr(), p.Bits()+1)
 		b := lo.Addr().As4()
 		binary.BigEndian.PutUint32(b[:], binary.BigEndian.Uint32(b[:])|1<<(32-lo.Bits()))
 		hi := netip.PrefixFrom(netip.AddrFrom4(b), lo.Bits())
-		if lo.Contains(a) {
+		if lo.Contains(q.Addr()) {
 			out, p = append(out, hi), lo
 		} else {
 			out, p = append(out, lo), hi
@@ -132,6 +125,19 @@ func domesticNow(list []names.Server, out func() (iface, gateway string)) func()
 			by, via, list = iface, gw, systemDomestic(max(index, 1), iface)
 		}
 		return list
+	}
+}
+
+// nearOf is names.Options.Near for a machine whose own network has asks for its resolvers. A name that the internet is not to
+// have is asked of those of them that are on a home network: one on the internet knows no more of it than another.
+func nearOf(asks func() []names.Server, outside func(ctx context.Context, network, address string) (net.Conn, error)) func(name string) names.Resolver {
+	return func(name string) names.Resolver {
+		if !names.Kept(name) {
+			return nil
+		}
+		return &names.Upstream{Current: func() []names.Server {
+			return slices.DeleteFunc(slices.Clone(asks()), func(s names.Server) bool { return !s.Addr.Addr().IsPrivate() && !s.Addr.Addr().IsLinkLocalUnicast() })
+		}, Dial: outside}
 	}
 }
 

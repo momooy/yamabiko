@@ -50,11 +50,16 @@ final class Vpn {
     try await ask(TunnelRequest(method: "POST", target: "/take", body: try Kept.configuration))?.said
   }
 
+  /// One that waits for news has a thread to itself, as in the extension. Those of Swift's own tasks are few,
+  /// one alone in a simulator, and who needs it, the test that looks at the panel say, waits as long.
   func ask(_ request: TunnelRequest) async -> TunnelAnswer? {
     guard now == .on else { return nil }
-    return try? await away {
-      MobileTunnelControl(request.method, request.target, request.body).map {
-        TunnelAnswer(status: $0.status, body: $0.body ?? Data())
+    return await withCheckedContinuation { said in
+      DispatchQueue.global(qos: .userInitiated).async {
+        said.resume(
+          returning: MobileTunnelControl(request.method, request.target, request.body).map {
+            TunnelAnswer(status: $0.status, body: $0.body ?? Data())
+          })
       }
     }
   }
@@ -63,6 +68,7 @@ final class Vpn {
 private final class Nothing: NSObject, MobilePacketFlowProtocol {
   func writePacket(_ packet: Data?) {}
   func changeSettings(_ settings: String?) {}
+  func memoryLeft() -> Int64 { 1 << 40 }  // it is a Mac's
 }
 
 #endif

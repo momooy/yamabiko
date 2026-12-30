@@ -424,8 +424,7 @@ class _ServicePageState extends State<_ServicePage> with Follow {
             color: context.ink,
             fontFeatures: const [FontFeature.tabularFigures()]).merge(style));
     final head = TextStyle(fontSize: 10, height: 1.2, color: context.inkSoft);
-    String speed(double v) =>
-        v < 13 ? '' : '${rateParts(v).$1} ${rateParts(v).$2}';
+    String speed(double v) => v < 13 ? '' : rateLabel(v);
     // Those with something open first, then by what they have had.
     final all = [...?_clients]..sort((a, b) {
         final by = (b.sessions > 0 ? 1 : 0) - (a.sessions > 0 ? 1 : 0);
@@ -454,11 +453,8 @@ class _ServicePageState extends State<_ServicePage> with Follow {
             key: ValueKey('client:${c.name}'),
             shaded: i.isEven,
             hour: c.sessions > 0 ? context.lineColor : Ruled.pale(context),
-            number: Text('${c.flows}',
-                style: TextStyle(
-                    fontSize: 12,
-                    fontWeight: FontWeight.w700,
-                    color: c.sessions > 0 ? scheme.onPrimary : context.ink)),
+            number: hourText(
+                c.flows, c.sessions > 0 ? scheme.onPrimary : context.ink),
             child: cells(
                 Row(children: [
                   Flexible(

@@ -274,8 +274,9 @@ class _MachinesViewState extends State<MachinesView> with Follow {
               'coming' => [
                   _alone(
                       tr('Joining …'),
-                      tr('An invitation is for one machine and valid for a day. If '
-                          'this one fails, request another.'),
+                      lostWord(n.lost) ??
+                          tr('An invitation is for one machine and valid for '
+                              'a day. If this one fails, request another.'),
                       tr('Cancel'),
                       waits: true)
                 ],
@@ -441,9 +442,12 @@ class _MachinesViewState extends State<MachinesView> with Follow {
                       'late' => tr('This share was used, has expired or was '
                           'withdrawn.'),
                       'off' => s.error,
-                      _ => tr('Connecting …'),
+                      _ => lostWord(s.lost) ?? tr('Connecting …'),
                     },
-                    style: TextStyle(fontSize: 14, color: context.inkSoft))
+                    maxLines: 3,
+                    style: TextStyle(
+                        fontSize: lostWord(s.lost) == null ? 14 : 12,
+                        color: context.inkSoft))
                 : Text(m.name,
                     maxLines: 1,
                     overflow: TextOverflow.ellipsis,
@@ -591,7 +595,13 @@ class _MachinesViewState extends State<MachinesView> with Follow {
                 here
                     ? const SizedBox()
                     : !there
-                        ? Text(tr('Offline'), style: small)
+                        ? Tooltip(
+                            message: lostWord(m.lost) ?? '',
+                            child: Text(
+                                m.lost == 'routers'
+                                    ? tr('No direct way')
+                                    : tr('Offline'),
+                                style: small))
                         : Text(way == null ? '–' : JourneyLine.ms(way.rttMs),
                             style: TextStyle(
                                 fontSize: 25,

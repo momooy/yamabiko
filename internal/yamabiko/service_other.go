@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 
-//go:build !windows && !darwin
+//go:build !windows && !darwin && !linux
 
 package yamabiko
 

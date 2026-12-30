@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/AFK-in-RL/tsubasa/conf"
+	"github.com/AFK-in-RL/tsubasa/netcfg"
 	"github.com/AFK-in-RL/tsubasa/subscribe"
 )
 
@@ -70,7 +71,9 @@ func firstText(ctx context.Context, pasted, home, control string, gateway bool) 
 			f.Nodes = append(f.Nodes, n.URI())
 		}
 	}
-	f.TunAddr = firstTunAddr(nodes)
+	if f.TunAddr = firstTunAddr(nodes); strings.Contains(f.TunAddr, ",") {
+		f.RouteIPv6 = routeIPv6Tunnel // the adapter has an IPv6 address only then
+	}
 	f.Domestic = strings.ToLower(strings.TrimSpace(home))
 	f.Control = control
 	f.FECEnabled, f.FECTarget = true, 0.001
@@ -90,7 +93,8 @@ func firstText(ctx context.Context, pasted, home, control string, gateway bool) 
 
 // firstTunAddr is the address in the tunnel: what a link says its holder has
 // (ip=), or one in the network it says, which is else the one the instructions
-// give a server. One picked is clear of the low ones, handed out by hand.
+// give a server. One picked is clear of the low ones, handed out by hand. An IPv6
+// network beside it gives the address of the same number.
 func firstTunAddr(nodes []subscribe.Node) string {
 	ip := "10.9.0.0/24"
 	for _, n := range nodes {
@@ -99,15 +103,28 @@ func firstTunAddr(nodes []subscribe.Node) string {
 			break
 		}
 	}
-	p, err := netip.ParsePrefix(ip)
-	if err != nil || p != p.Masked() || !p.Addr().Is4() || p.Bits() < 8 || p.Bits() > 29 {
-		return ip // an address, or what prepare says is wrong
+	p, p6, err := netcfg.TunAddrs(ip)
+	if err != nil || !p.IsValid() || p.Bits() < 8 || p.Bits() > 29 {
+		return ip // what prepare says is wrong
 	}
 	size := 1 << (32 - p.Bits())
-	from := min(64, size/2)
 	a := p.Addr().As4()
-	binary.BigEndian.PutUint32(a[:], binary.BigEndian.Uint32(a[:])+uint32(from+rand.IntN(size-1-from)))
-	return netip.PrefixFrom(netip.AddrFrom4(a), p.Bits()).String()
+	n := int(binary.BigEndian.Uint32(a[:])) & (size - 1)
+	if n == 0 { // no address, but a network
+		from := min(64, size/2)
+		n = from + rand.IntN(size-1-from)
+		binary.BigEndian.PutUint32(a[:], binary.BigEndian.Uint32(a[:])|uint32(n))
+		p = netip.PrefixFrom(netip.AddrFrom4(a), p.Bits())
+	}
+	if !p6.IsValid() {
+		return p.String()
+	}
+	if p6 == p6.Masked() && p6.Bits() <= 96 {
+		b := p6.Addr().As16()
+		binary.BigEndian.PutUint32(b[12:], uint32(n))
+		p6 = netip.PrefixFrom(netip.AddrFrom16(b), p6.Bits())
+	}
+	return p.String() + "," + p6.String()
 }
 
 // readPasted is what was pasted, given on standard input: a link has a

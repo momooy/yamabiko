@@ -4,11 +4,14 @@ package yamabiko
 
 import (
 	"fmt"
+	"maps"
 	"net/netip"
-	"sort"
+	"slices"
 	"strings"
+	"time"
 
 	"github.com/AFK-in-RL/tsubasa/conf"
+	"github.com/AFK-in-RL/yamabiko/internal/approute"
 	"github.com/AFK-in-RL/yamabiko/internal/names"
 )
 
@@ -18,21 +21,23 @@ import (
 //
 //	[lanes]
 //	work = "backup"
+//	video = ["here", "there"]   # the nearest of them (among.go)
 //
 //	[route]
-//	rules = ["suffix,example.org,work", "cidr,203.0.113.0/24,work"]
+//	rules = ["suffix,example.org,work", "app,game.exe,work", "cidr,203.0.113.0/24,work"]
 //
 // Which lane a name goes by is decided where every other rule about names is,
 // at the DNS question (internal/names): the question itself goes by the
-// lane's exit, and the addresses it is answered with are the lane's. Which
-// client has a lane's connections is liveClient's.
+// lane's exit, and the addresses it is answered with are the lane's. A program's
+// is said of each connection as it begins (appsRouter). Which client has a
+// lane's connections is liveClient's.
 
-// lanesTable is the config table of the lanes: lanes.<name> = "<node>".
+// lanesTable is the config table of the lanes: lanes.<name> = "<node>", or several.
 const lanesTable = "lanes."
 
-// lanesFromDoc reads [lanes]: lane -> the node it is set to.
-func lanesFromDoc(d *conf.Doc) (map[string]string, error) {
-	var out map[string]string
+// lanesFromDoc reads [lanes]: lane -> the nodes it is set to.
+func lanesFromDoc(d *conf.Doc) (map[string]laneExits, error) {
+	out := map[string]laneExits{}
 	for _, key := range d.Keys() {
 		raw, ok := strings.CutPrefix(key, lanesTable)
 		if !ok {
@@ -42,47 +47,43 @@ func lanesFromDoc(d *conf.Doc) (map[string]string, error) {
 		if err != nil {
 			return nil, fmt.Errorf("[lanes]: %v", err)
 		}
-		exit := strings.TrimSpace(d.Str(key, ""))
-		if exit == "" {
+		var exits laneExits
+		for _, exit := range d.Strs(key) {
+			if exit = strings.TrimSpace(exit); slices.Contains(exits, exit) {
+				return nil, fmt.Errorf("[lanes]: lane %q has %q twice", name, exit)
+			}
+			exits = append(exits, exit)
+		}
+		if len(exits) == 0 || slices.Contains(exits, "") {
 			return nil, fmt.Errorf("[lanes]: lane %q is set to no node", name)
 		}
 		if _, dup := out[name]; dup {
 			return nil, fmt.Errorf("[lanes]: lane %q is there twice", name)
 		}
-		if out == nil {
-			out = map[string]string{}
-		}
-		out[name] = exit
+		out[name] = exits
 	}
 	return out, nil
 }
 
 // laneNames lists the lanes, in order.
-func laneNames(lanes map[string]string) []string {
-	out := make([]string, 0, len(lanes))
-	for name := range lanes {
-		out = append(out, name)
-	}
-	sort.Strings(out)
-	return out
-}
+func laneNames(lanes map[string]laneExits) []string { return slices.Sorted(maps.Keys(lanes)) }
 
 // validateLanes checks [lanes] as far as a config alone can say: the names,
 // and that the mode is one lanes work in. A lane set to a node the config
 // does not have is not refused here: a subscription may drop a node, and the
 // lane is then closed, and says so, while the rest of the tunnel runs.
-func validateLanes(d *conf.Doc) (map[string]string, error) {
+func validateLanes(d *conf.Doc) error {
 	lanes, err := lanesFromDoc(d)
 	if err != nil || len(lanes) == 0 {
-		return nil, err
+		return err
 	}
 	if proxyListen(d) != "" {
-		return nil, fmt.Errorf("[lanes] needs the network adapter (tun-addr), not socks-listen")
+		return fmt.Errorf("[lanes] needs the network adapter (tun-addr), not socks-listen")
 	}
 	if len(d.Strs("nodes")) == 0 {
-		return nil, fmt.Errorf("[lanes] sets each lane to a node: list the exits in nodes, as tsubasa:// links")
+		return fmt.Errorf("[lanes] sets each lane to a node: list the exits in nodes, as tsubasa:// links")
 	}
-	return lanes, nil
+	return nil
 }
 
 // setLaneInConfig records the node a lane is set to, for the next run. The
@@ -92,118 +93,63 @@ func setLaneInConfig(cfgPath, lane, node string) error {
 		if _, ok := f.Lanes[lane]; !ok {
 			return fmt.Errorf("the config has no lane %q", lane)
 		}
-		f.Lanes[lane] = node
+		f.Lanes[lane] = laneExits{node}
 		return nil
 	})
-}
-
-// laneNet is an address rule that names a lane.
-type laneNet struct {
-	net  netip.Prefix
-	lane string
-}
-
-// splitLaneRules parts the rules about addresses into those that name a lane
-// and the rest, which are the per-application engine's.
-func splitLaneRules(addrRules []string, lanes map[string]string) (nets []laneNet, rest []string, err error) {
-	for _, line := range addrRules {
-		parts := strings.SplitN(line, ",", 3)
-		if len(parts) == 3 {
-			lane := strings.ToLower(strings.TrimSpace(parts[2]))
-			if _, ok := lanes[lane]; ok {
-				switch strings.ToLower(strings.TrimSpace(parts[0])) {
-				case "cidr", "ip-cidr", "ip":
-				default:
-					return nil, nil, fmt.Errorf("route rule %q has invalid type %q", line, strings.TrimSpace(parts[0]))
-				}
-				// Of either family: an IPv6 one is met where IPv6 is carried.
-				pfx, perr := netip.ParsePrefix(strings.TrimSpace(parts[1]))
-				if perr != nil {
-					return nil, nil, fmt.Errorf("route rule %q has invalid CIDR %q", line, strings.TrimSpace(parts[1]))
-				}
-				nets = append(nets, laneNet{pfx.Masked(), lane})
-				continue
-			}
-		}
-		rest = append(rest, line)
-	}
-	// The narrowest first: the first that holds an address is the one that
-	// names it most closely.
-	sort.SliceStable(nets, func(i, j int) bool { return nets[i].net.Bits() > nets[j].net.Bits() })
-	return nets, rest, nil
 }
 
 // blockedLane is where a network a list blocks goes: a lane no config can
 // name, which is therefore never open, and whose connections are refused as a
 // closed lane's are.
-const blockedLane = "block"
+const blockedLane = approute.Block
 
-// laneRouting is which lane a packet, or a destination, goes by: the lane of
-// its name where the names desk knows one, or else of the narrowest network
-// that holds its address, in an address rule or in a list.
+// laneRouting is which lane a connection, or a packet of none, goes by: as the rules about who connects
+// say of it (appsRouter), or, where there are none, those about where it is to.
 type laneRouting struct {
-	desk *names.Desk // nil: names are not read (names.enabled = false)
-	nets []laneNet
+	apps  *appsRouter
+	desk  *names.Desk     // nil: names are not read (names.enabled = false)
+	alone *names.Rules    // and the rules are these
+	own   map[string]bool // the lanes that are an exit's, which a rule names itself
+	// weighs is whether a line of Lua goes by how far the exits are, which apps is told then.
+	weighs bool
 }
 
 func (r *laneRouting) ofPacket(pkt []byte) string {
+	if f, _, ok := approute.FlowOf(pkt); ok && !(f.UDP && f.Dst.Port() == 53) {
+		return laneOfWay(r.way(f, f.Dst.Addr()))
+	}
 	if r.desk != nil {
 		if lane := r.desk.Lane(pkt); lane != "" {
 			return lane
 		}
 	}
 	if dst, ok := names.Destination(pkt); ok {
-		return r.ofNet(dst)
+		return r.ofAddr(dst)
 	}
 	return ""
 }
 
-func (r *laneRouting) ofAddr(addr netip.Addr) string {
+func (r *laneRouting) ofAddr(addr netip.Addr) string { return laneOfWay(r.way(flowKey{}, addr)) }
+
+// way is where the rules have a connection go whose far end is at to: with a name's stand-in, not where it
+// was sent. The zero one is this program's own.
+func (r *laneRouting) way(f flowKey, to netip.Addr) approute.Way {
+	if w, ok := r.apps.way(f); ok {
+		return w
+	}
+	where, known := approute.Where(r.alone), approute.Known{For: names.For{Addr: to}}
 	if r.desk != nil {
-		if lane := r.desk.LaneOf(addr); lane != "" {
-			return lane
-		}
+		where, known.For = r.desk, r.desk.At(to)
 	}
-	return r.ofNet(addr)
+	w, _ := (*approute.Lines)(nil).Of(flowKey{}, known, where, time.Time{})
+	return w
 }
 
-// ofNet is the lane of the narrowest network that holds addr. A rule written
-// out stands over a list's network of the same width.
-func (r *laneRouting) ofNet(addr netip.Addr) string {
-	if names.StandIns.Contains(addr) {
-		return "" // a list may have them among a machine's own networks, and it is for the name that one is
+// laneOfWay is the lane that goes w's way. What goes direct, and comes here all the same, goes by the exit
+// in use: nothing here can send it out.
+func laneOfWay(w approute.Way) string {
+	if w.To == approute.Direct || w.To == approute.Proxy {
+		return defaultLane
 	}
-	lane, bits := "", -1
-	for _, n := range r.nets {
-		if n.net.Contains(addr) {
-			lane, bits = n.lane, n.net.Bits()
-			break
-		}
-	}
-	if r.desk == nil {
-		return lane
-	}
-	rule, width := r.desk.Net(addr)
-	switch {
-	case rule == nil || width <= bits:
-		return lane
-	case rule.Verdict == names.Block:
-		return blockedLane
-	case rule.Verdict == names.Proxy:
-		return rule.Lane
-	}
-	return "" // direct, and here all the same: its route was not made
-}
-
-// laneRoutingOf reads a config's lanes and the address rules that name them.
-func laneRoutingOf(d *conf.Doc, desk *names.Desk) (lanes map[string]string, routing *laneRouting, err error) {
-	if lanes, err = lanesFromDoc(d); err != nil {
-		return nil, nil, err
-	}
-	addrRules, _ := splitRules(d.Strs("route.rules"))
-	nets, _, err := splitLaneRules(addrRules, lanes)
-	if err != nil {
-		return nil, nil, err
-	}
-	return lanes, &laneRouting{desk: desk, nets: nets}, nil
+	return w.To
 }

@@ -5,8 +5,8 @@
 // rights for them, the panel only talks to it. When the two are installed side
 // by side the panel can start yamabiko, asking the system for those rights
 // where its configuration needs them. On Windows it can make it a service,
-// which asks for them once; on a Mac it is one from the first start that needs
-// them.
+// which asks for them once; on a Mac, and on a Linux with systemd, it is one
+// from the first start that needs them.
 
 import 'dart:convert';
 import 'dart:io';
@@ -32,7 +32,8 @@ class CoreLauncher {
   /// On a Mac the panel is an application bundle, which is not a place to
   /// keep what changes: yamabiko is among the bundle's helpers
   /// (`Contents/Helpers/yamabiko`), and the configuration in the user's
-  /// `Library/Application Support/yamabiko`.
+  /// `Library/Application Support/yamabiko`. On Linux that is among the user's
+  /// others as well, in `~/.config/yamabiko`.
   static CoreLauncher beside({
     Map<String, String>? environment,
     String? panelExecutable,
@@ -49,16 +50,32 @@ class CoreLauncher {
             ? '${_dirOf(dir, sep)}/Helpers/yamabiko'
             : '$dir$sep${onWindows ? 'yamabiko.exe' : 'yamabiko'}');
     final config = env['YAMABIKO_CONFIG'] ??
-        (onMac
-            ? '${env['HOME'] ?? ''}/Library/Application Support/yamabiko/yamabiko.toml'
-            : '$dir${sep}yamabiko.toml');
+        (onWindows
+            ? '$dir${sep}yamabiko.toml'
+            : '${onMac ? '${env['HOME'] ?? ''}/Library/Application Support' : _configHome(env)}/yamabiko/yamabiko.toml');
     return CoreLauncher(core, config);
   }
 
-  // Where yamabiko puts itself as a service of a Mac (service_darwin.go).
-  static const _macProgram = '/Library/PrivilegedHelperTools/yamabiko';
-  static const _macConfig =
-      '/Library/Application Support/yamabiko/yamabiko.toml';
+  /// Where a user of Linux keeps configurations.
+  static String _configHome(Map<String, String> env) =>
+      switch (env['XDG_CONFIG_HOME']) {
+        final set? when set.isNotEmpty => set,
+        _ => '${env['HOME'] ?? ''}/.config'
+      };
+
+  // Where yamabiko puts itself as a service, and its configuration
+  // (service_darwin.go, service_linux.go).
+  static const _onMac = (
+    '/Library/PrivilegedHelperTools/yamabiko',
+    '/Library/Application Support/yamabiko/yamabiko.toml'
+  );
+  static const _onLinux =
+      ('/usr/local/libexec/yamabiko', '/var/lib/yamabiko/yamabiko.toml');
+
+  /// Whether what needs rights is made a service by its first start, and is
+  /// started by the panel from then on without any (keeper.go).
+  static final bool keeps = Platform.isMacOS ||
+      Platform.isLinux && Directory('/run/systemd/system').existsSync();
 
   /// The service, where yamabiko is one, or what is [beside] the panel. Null
   /// when there is no yamabiko.
@@ -78,15 +95,15 @@ class CoreLauncher {
         mac: mac);
     final onWindows = windows ?? Platform.isWindows;
     final onMac = mac ?? (windows == null && Platform.isMacOS);
-    if ((onWindows || onMac) &&
-        env['YAMABIKO_CORE'] == null &&
-        env['YAMABIKO_CONFIG'] == null) {
-      final its = onMac
-          ? _macProgram
-          : '${env['ProgramFiles'] ?? r'C:\Program Files'}\\yamabiko\\yamabiko.exe';
-      final data = onMac
-          ? _macConfig
-          : '${env['ProgramData'] ?? r'C:\ProgramData'}\\yamabiko\\yamabiko.toml';
+    if (env['YAMABIKO_CORE'] == null && env['YAMABIKO_CONFIG'] == null) {
+      final (its, data) = onMac
+          ? _onMac
+          : onWindows
+              ? (
+                  '${env['ProgramFiles'] ?? r'C:\Program Files'}\\yamabiko\\yamabiko.exe',
+                  '${env['ProgramData'] ?? r'C:\ProgramData'}\\yamabiko\\yamabiko.toml'
+                )
+              : _onLinux;
       if (there(its) && there(data)) {
         return CoreLauncher(there(l.core) ? l.core : its, data, service: true);
       }
@@ -100,11 +117,23 @@ class CoreLauncher {
   bool get writes => false;
 
   /// Whether it can be made a service, which it is not yet.
-  bool get canBeService => (Platform.isWindows || Platform.isMacOS) && !service;
+  bool get canBeService => (Platform.isWindows || keeps) && !service;
 
   /// The country this machine is set to, by its code; empty when it does not
   /// say.
   Future<String> home() async {
+    if (Platform.isLinux) {
+      // By its clock: many a Linux speaks American English wherever it is.
+      try {
+        final zone =
+            (await Link('/etc/localtime').target()).split('/zoneinfo/').last;
+        for (final l
+            in await File('/usr/share/zoneinfo/zone.tab').readAsLines()) {
+          final of = l.split('\t');
+          if (of.length > 2 && of[2] == zone) return of[0].toLowerCase();
+        }
+      } catch (_) {/* the language says it, perhaps */}
+    }
     if (Platform.isWindows) {
       try {
         final r = await Process.run('reg.exe',
@@ -113,7 +142,7 @@ class CoreLauncher {
         if (m != null) return m.group(1)!.toLowerCase();
       } catch (_) {/* the language says it, perhaps */}
     }
-    return RegExp(r'[-_]([A-Z]{2})$')
+    return RegExp(r'[-_]([A-Z]{2})(?=[.@]|$)')
             .firstMatch(Platform.localeName)
             ?.group(1)
             ?.toLowerCase() ??
@@ -238,9 +267,12 @@ class CoreLauncher {
   /// The command that has yamabiko make itself a service ([args] `-install`)
   /// or take itself away, with an administrator's rights, and ends as it did.
   /// The rights may be another user's, so it is told whose the service is: on
-  /// a Mac [user], by his number.
+  /// a Mac and on Linux [user], by his number.
   (String executable, List<String> arguments) serviceCommand(List<String> args,
-      {String? user}) {
+      {String? user, bool? mac}) {
+    if (user != null && !(mac ?? Platform.isMacOS)) {
+      return ('pkexec', [core, ...args, '-for', user]);
+    }
     if (user != null) {
       // The system's own prompt for an administrator's password, which
       // osascript shows for a shell command.
@@ -260,18 +292,28 @@ class CoreLauncher {
         r'-Verb RunAs -WindowStyle Hidden -Wait -PassThru; exit $p.ExitCode');
   }
 
-  /// Runs [serviceCommand]. What went wrong is on the errors of osascript, or
-  /// of PowerShell where the rights were not given, and else the last thing in
-  /// the service's log.
+  /// Runs [serviceCommand]. What went wrong is on the errors of osascript or
+  /// pkexec, or of PowerShell where the rights were not given, and else the last
+  /// thing in the service's log.
   Future<void> _asService(List<String> args) async {
     final (exe, given) = serviceCommand(args,
-        user: Platform.isMacOS
-            ? '${(await Process.run('/usr/bin/id', ['-u'])).stdout}'.trim()
-            : null);
-    final r = await Process.run(exe, given);
+        user: Platform.isWindows
+            ? null
+            : '${(await Process.run('id', ['-u'])).stdout}'.trim());
+    final ProcessResult r;
+    try {
+      r = await Process.run(exe, given);
+    } on ProcessException catch (e) {
+      throw StartFailed(
+          '$exe, which asks for an administrator\'s rights, does not run: ${e.message}');
+    }
     if (r.exitCode == 0) return;
+    if (Platform.isLinux && '${r.stderr}'.contains('authentication agent')) {
+      throw const StartFailed("this desktop has nothing that asks for an "
+          "administrator's password (a polkit agent)");
+    }
     var said =
-        Platform.isMacOS ? whyNot('${r.stderr}') : _firstLine('${r.stderr}');
+        Platform.isWindows ? _firstLine('${r.stderr}') : whyNot('${r.stderr}');
     if (said.isEmpty && Platform.isWindows) {
       try {
         final data = Platform.environment['ProgramData'] ?? r'C:\ProgramData';
@@ -284,13 +326,17 @@ class CoreLauncher {
     throw StartFailed(said.isEmpty ? 'status ${r.exitCode}' : said);
   }
 
-  /// The last thing in [said], less what osascript or the log has around it:
-  /// what a command that failed said itself, or that the prompt was refused.
+  /// The last thing in [said], less what osascript, pkexec or the log has
+  /// around it: what a command that failed said itself, or that the prompt was
+  /// refused.
   static String whyNot(String said) => said
       .split(RegExp(r'[\r\n]+'))
       .map((l) => l
           .trim()
-          .replaceFirst(RegExp(r'^\d+:\d+: execution error: '), '')
+          .replaceFirst(
+              RegExp(r'^(\d+:\d+: execution error|'
+                  r'Error executing command as another user): '),
+              '')
           .replaceFirst(RegExp(r' \(-?\d+\)$'), '')
           .replaceFirst(
               RegExp(r'^\d{4}/\d\d/\d\d \d\d:\d\d:\d\d (yamabiko: )?'), ''))
@@ -301,9 +347,8 @@ class CoreLauncher {
   /// came up shows in the panel's next poll. Throws if the command could not
   /// be run, or if the rights were not given.
   ///
-  /// On a Mac what needs rights is made a service by its first start, and is
-  /// started by the panel from then on without any: the launcher of what there
-  /// is now is returned.
+  /// Where what needs rights is made a service by its first start ([keeps]) the
+  /// launcher of what there is now is returned.
   Future<CoreLauncher> start() async {
     if (service && Platform.isWindows) {
       await _startService();
@@ -315,7 +360,7 @@ class CoreLauncher {
       return there ? this : await install();
     }
     final withRights = needsRights(await File(config).readAsString());
-    if (Platform.isMacOS && withRights) {
+    if (keeps && withRights) {
       return install(from: config, withSystem: false);
     }
     final (exe, args) =
@@ -339,8 +384,9 @@ class CoreLauncher {
     }
   }
 
-  /// Has the part of the service that is always there on a Mac start yamabiko
-  /// (keeper.go), by the socket it listens on for its user. False if none does.
+  /// Has the part of the service that is always there on a Mac and on Linux
+  /// start yamabiko (keeper.go), by the socket it listens on for its user. False
+  /// if none does.
   static Future<bool> askKeeper(String socket) async {
     final at = InternetAddress(socket, type: InternetAddressType.unix);
     for (var i = 0;; i++) {
@@ -389,7 +435,7 @@ class CoreLauncher {
   /// Makes yamabiko a service of this system and starts it: with the
   /// configuration at [from], or, where it is one already, with the programs
   /// beside the panel in place of the ones it has. It starts [withSystem] from
-  /// then on, or, on a Mac, only from the panel.
+  /// then on, or, where there is a keeper, only from the panel.
   Future<CoreLauncher> install({String? from, bool withSystem = true}) async {
     await _asService([
       '-install',
@@ -406,7 +452,7 @@ class CoreLauncher {
               ..remove('YAMABIKO_CORE')
               ..remove('YAMABIKO_CONFIG')) ??
         this;
-    if (Platform.isMacOS && now.service && from == config) {
+    if (!Platform.isWindows && now.service && from == config) {
       // Nothing reads this one any more. Who opens it finds the one that is read.
       await File(config).delete();
       await Link(config).create(now.config);
@@ -427,18 +473,22 @@ class CoreLauncher {
     } else if (await beside.exists() && await beside.readAsString() != text) {
       await beside.rename('${beside.path}.old');
     }
+    await beside.create();
+    if (!Platform.isWindows) {
+      await Process.run('chmod', ['600', beside.path]); // passwords are in it
+    }
     await beside.writeAsString(text);
     return find();
   }
 
   /// The first start: makes a configuration of what was [pasted] -- the links
   /// of servers, or the address of a subscription -- and starts yamabiko with
-  /// it, [withSystem] as a service; on a Mac it is one in any case. [home] is a
-  /// country's code, or empty.
+  /// it, [withSystem] as a service; where it [keeps] it is one in any case.
+  /// [home] is a country's code, or empty.
   Future<CoreLauncher> begin(String pasted,
       {required String home, required bool withSystem}) async {
     // A service has a configuration of its own: this one is on its way there.
-    final dir = withSystem || Platform.isMacOS
+    final dir = withSystem || keeps
         ? await Directory.systemTemp.createTemp('yamabiko')
         : null;
     try {

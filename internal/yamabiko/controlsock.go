@@ -23,7 +23,7 @@ func socketOf(cfgPath string) string {
 // lookable is what anybody on this machine is told at an address and port: how yamabiko does. The
 // last two end an update, which the panel of 313.05 may have begun there: it hears that what it
 // put on trial runs, and has it stay.
-var lookable = []string{"GET /{$}", "GET /status", "GET /healthz", "GET /metrics", "GET /names", "GET /names/try", "GET /flows", "GET /connections",
+var lookable = []string{"GET /{$}", "GET /status", "GET /healthz", "GET /metrics", "GET /names", "GET /names/try", "GET /route/try", "GET /flows", "GET /connections",
 	"GET /v1/about", "POST /v1/settings/keep"}
 
 // controlListen opens what `control` names (local.Listen). The configuration of a service is not

@@ -1,15 +1,16 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 //
-// The names page: which way names go, and the rules that say so. yamabiko reads
-// the DNS questions on its adapter; a name a rule names goes the way the rule
-// says, and a name no rule names is sorted by asking what a domestic client
-// would be told (GET /names, GET /names/try, the rules in route.rules).
+// The names page: which way the names went that were asked for, and why.
+// yamabiko reads the DNS questions on its adapter; a name goes the way a rule
+// says, and one that no rule is about is sorted by asking what a domestic
+// client would be told (GET /names).
 
 import 'package:material_ui/material_ui.dart';
 
 import 'editing.dart';
 import 'l10n.dart';
 import 'rail.dart';
+import 'rules.dart';
 import 'theme.dart';
 import 'follow.dart';
 
@@ -74,10 +75,8 @@ class NamesReport {
 /// The ways a verdict reads on the page: the word, and whether the name goes
 /// through the tunnel (true), outside it (false), or nowhere (null).
 (String, bool?) verdictWords(String verdict) => switch (verdict) {
-      'direct' => (tr('Direct'), false),
-      'domestic' => (tr('Direct'), false),
-      'proxy' => (tr('Tunnel'), true),
-      'foreign' => (tr('Tunnel'), true),
+      'direct' || 'domestic' => (tr('Direct'), false),
+      'proxy' || 'foreign' => (tr('Tunnel'), true),
       'block' => (tr('Blocked'), null),
       _ => (tr('As its address'), null),
     };
@@ -94,111 +93,61 @@ String reason(String verdict, String by) {
         ? tr('served domestically, as the rest of its site')
         : tr('served from abroad, as the rest of its site');
   }
+  if (by == "a name of this network's own") {
+    return tr("a name of this network's own");
+  }
   if (by.isEmpty) return tr('no rule covers it');
   final (rule, entry) = ruleParts(by);
   if (rule == null) return tr('rule {rule}', {'rule': by});
   // The file of a list, without the path or the address it is at.
-  final value = rule.kind == 'list'
-      ? rule.value.split(RegExp(r'[/\\]')).last
-      : rule.value;
+  final value =
+      rule.kind == 'list' ? rule.what.split(RegExp(r'[/\\]')).last : rule.what;
   return tr('rule {rule}', {
     'rule': [
-      '${kindWord(rule.kind).toLowerCase()} $value',
+      '${rule.kind == 'lua' ? 'Lua' : kindWord(rule.kind).toLowerCase()} $value',
       if (entry.isNotEmpty) entry
     ].join(' · ')
   });
 }
 
-/// The rule a verdict was reached by, and for one that is a list, the entry
-/// in it: "list,cn.txt,direct (example.com)".
-(NameRule?, String) ruleParts(String by) {
-  final m = RegExp(r'^(.*?)(?: \((.*)\))?$').firstMatch(by)!;
-  return (NameRule.parse(m[1]!), m[2] ?? '');
-}
-
 /// The rule to change to send [d]'s site another way: the one written out that
-/// says where the name goes, if it is about this site and no other; else a new
-/// one, for the site, or for what a list has of it that is longer, since of
-/// two rules the longer wins.
-NameRule ruleFor(NameDecision d, List<NameRule> rules) {
+/// says where the name goes, if it is about this site and no other; else one
+/// for the site, or for what a list has of it that is longer, since of two
+/// rules the arbiter takes the longer. It is a new one where there is none.
+Rule ruleFor(NameDecision d, List<Rule> rules) {
   final (by, entry) = ruleParts(d.by);
   bool within(String name) => name == d.site || name.endsWith('.${d.site}');
   if (by != null && (by.kind == 'suffix' || by.kind == 'domain')) {
     for (final r in rules) {
-      if (r.line == by.line && within(r.value)) return r;
+      if (!r.off && r.says(by) && within(r.what)) return r;
     }
   }
   final named = d.name == entry || d.name.endsWith('.$entry');
-  return NameRule('suffix', named && within(entry) ? entry : d.site, 'direct');
+  final about = named && within(entry) ? entry : d.site;
+  return rules
+          .where((r) =>
+              !r.off && r.kind == 'suffix' && r.what.toLowerCase() == about)
+          .firstOrNull ??
+      Rule('suffix', about, 'direct');
 }
 
-/// One rule about names, as the editor holds it.
-class NameRule {
-  String kind; // suffix, domain, keyword, list
-  String value;
-  String verdict; // direct, proxy, block, or the name of a lane
-  NameRule(this.kind, this.value, this.verdict);
-
-  static const kinds = ['suffix', 'domain', 'keyword', 'list'];
-  static const verdicts = ['direct', 'proxy', 'block'];
-  static const _aliases = {
-    'domain-suffix': 'suffix',
-    'full': 'domain',
-    'domain-keyword': 'keyword',
-    'reject': 'block',
-  };
-
-  /// A route.rules line as a rule about names; null for a rule about
-  /// addresses, which the editor leaves as it is.
-  static NameRule? parse(String line) {
-    final parts = line.split(',');
-    if (parts.length != 3) return null;
-    var kind = parts[0].trim().toLowerCase();
-    kind = _aliases[kind] ?? kind;
-    if (!kinds.contains(kind)) return null;
-    var verdict = parts[2].trim().toLowerCase();
-    verdict = _aliases[verdict] ?? verdict;
-    return NameRule(kind, parts[1].trim(), verdict);
-  }
-
-  String get line => '$kind,${value.trim()},$verdict';
+/// Has [d]'s site go by [way] from now on, and gives the rule that says so.
+Rule sendSite(List<Rule> rules, NameDecision d, String way) {
+  final rule = ruleFor(d, rules);
+  if (!rules.contains(rule)) putRule(rules, rule);
+  return rule..way = way;
 }
-
-/// What a rule's kind is called on the page.
-String kindWord(String kind) => switch (kind) {
-      'suffix' => tr('Suffix'),
-      'domain' => tr('Exact name'),
-      'keyword' => tr('Keyword'),
-      'list' => tr('List'),
-      _ => kind,
-    };
-
-/// What the way a rule sends things is called: a lane by its own name.
-String wayWord(String way) => switch (way) {
-      'direct' => tr('Direct'),
-      'proxy' => tr('Tunnel'),
-      'smart' => tr('Smart'),
-      'block' => tr('Block'),
-      _ => way,
-    };
-
-/// route.rules with its rules about names replaced by [rules]; the rules about
-/// addresses keep their place, first.
-List<String> mergeRules(List<String> existing, List<NameRule> rules) => [
-      for (final l in existing)
-        if (l.trim().isNotEmpty && NameRule.parse(l) == null) l,
-      for (final r in rules)
-        if (r.value.trim().isNotEmpty) r.line,
-    ];
 
 class NamesView extends StatefulWidget {
   final Future<NamesReport> Function([String? since]) report;
-  final Future<(String verdict, String by)> Function(String name) tryName;
   final Future<Map<String, dynamic>> Function() getFields;
   final Future<String> Function(Map<String, dynamic>) saveFields;
 
   /// Called after a save of settings that wait for a restart.
   final VoidCallback? onSaved;
+
+  /// Goes to the table of rules.
+  final VoidCallback? onRules;
   final bool readOnly;
 
   /// There is no yamabiko that sorts them just now.
@@ -206,57 +155,39 @@ class NamesView extends StatefulWidget {
   const NamesView(
       {super.key,
       required this.report,
-      required this.tryName,
       required this.getFields,
       required this.saveFields,
       this.readOnly = false,
       this.atRest = false,
+      this.onRules,
       this.onSaved});
 
   @override
   State<NamesView> createState() => _NamesViewState();
 }
 
-class _NamesViewState extends State<NamesView> with Editing, Follow {
+class _NamesViewState extends State<NamesView> with Follow {
   NamesReport? _report;
   String? _error;
 
   final _find = TextEditingController();
   final _findFocus = FocusNode();
-  String? _tried;
-
-  // The rules are shown, and not the recent names: there are none at rest.
-  late bool _ofRules = widget.atRest;
-  List<NameRule> _rules = [];
-  List<NameRule> _found = []; // of them, those the find field finds
   Map<String, dynamic>? _fields;
-  bool _dirty = false, _saving = false;
+  bool _saving = false;
   String? _note;
   bool _noteOk = true;
 
   @override
   void initState() {
     super.initState();
-    _loadRules();
+    _waysToo();
   }
 
   @override
   void didUpdateWidget(NamesView old) {
     super.didUpdateWidget(old);
-    if (old.readOnly && !widget.readOnly && !edited) _loadRules();
+    if (old.readOnly && !widget.readOnly) _waysToo();
   }
-
-  @override
-  bool get edited => _dirty;
-
-  String get _wanted => _find.text.trim().toLowerCase();
-
-  /// The rules the find field finds, gone through when it changes and not as
-  /// one of them is typed in, which would take the row away under the typing.
-  void _sift() => _found = [
-        for (final r in _rules)
-          if (r.line.toLowerCase().contains(_wanted)) r
-      ];
 
   @override
   void dispose() {
@@ -282,99 +213,37 @@ class _NamesViewState extends State<NamesView> with Editing, Follow {
     }
   }
 
-  Future<void> _loadRules() async {
+  Future<void> _waysToo() async {
     try {
       final f = await widget.getFields();
-      if (!mounted) return;
-      setState(() {
-        _fields = f;
-        _rules = [
-          for (final l in ((f['route_rules'] as List?) ?? const []))
-            if (NameRule.parse('$l') case final r?) r
-        ];
-        _dirty = false;
-        _sift();
-      });
-    } catch (e) {
-      if (mounted) {
-        setState(() {
-          _note = tr('the rules could not be read: {error}', {'error': e});
-          _noteOk = false;
-        });
-      }
-    }
+      if (mounted) setState(() => _fields = f);
+    } catch (_) {/* the ways are shown, and not changed */}
   }
 
-  /// The lanes of the configuration, which a rule may name.
-  List<String> get _lanes => [
-        for (final k in ((_fields?['lanes'] as Map?) ?? const {}).keys) '$k'
-      ]..sort();
-
-  Future<void> _ask() async {
-    final name = _find.text.trim();
-    if (name.isEmpty) return;
-    try {
-      final (verdict, by) = await widget.tryName(name);
-      final (word, _) = verdictWords(verdict);
-      setState(() => _tried = verdict.isEmpty
-          ? tr(
-              '{name}: no rule covers it, and it has not been probed yet. It '
-              'is sorted the first time it is looked up.',
-              {'name': name})
-          : '$name: $word — ${reason(verdict, by)}');
-    } catch (e) {
-      setState(() => _tried = '$name: $e');
-    }
-  }
-
-  /// Sends the site of [d] by [way], from now on.
-  Future<void> _send(NameDecision d, String way) async {
-    final rule = ruleFor(d, _rules);
-    setState(() {
-      if (!_rules.contains(rule)) _rules.insert(0, rule);
-      rule.verdict = way;
-      _dirty = true;
-      _sift();
-    });
-    await _save(said: '${rule.value} → ${wayWord(way)}');
-  }
-
-  Future<void> _save({bool? enabled, String? said}) async {
-    final f = _fields;
-    if (f == null || _saving) return;
+  /// Has [change] made to the configuration as it is by now, and says [said].
+  Future<void> _change(
+      String said, void Function(Map<String, dynamic> f) change) async {
+    if (_saving) return;
     setState(() => _saving = true);
+    String note;
+    var ok = true;
     try {
-      final out = await widget.getFields(); // as it is by now
-      if (_dirty) {
-        out['route_rules'] = mergeRules(
-            [for (final l in (out['route_rules'] as List?) ?? const []) '$l'],
-            _rules);
-      }
-      if (enabled != null) out['names_enabled'] = enabled;
-      final note = await widget.saveFields(out);
-      // Rules take effect at once; turning the desk on waits for a restart.
-      if (enabled != null) widget.onSaved?.call();
-      if (!mounted) return;
-      setState(() {
-        _note = [
-          if (said != null) said,
-          note.contains('took effect at once')
-              ? tr('Saved. The rules are in effect.')
-              : note
-        ].join(' · ');
-        _noteOk = !note.contains('NOT');
-      });
-      await _loadRules();
+      final f = await widget.getFields();
+      change(f);
+      final answer = await widget.saveFields(f);
+      ok = !answer.contains('NOT');
+      note = ok ? said : answer;
+      _fields = f;
     } catch (e) {
-      if (mounted) {
-        setState(() {
-          _note = '$e';
-          _noteOk = false;
-        });
-      }
-    } finally {
-      if (mounted) setState(() => _saving = false);
+      note = faultWords('$e');
+      ok = false;
     }
+    if (!mounted) return;
+    setState(() {
+      _saving = false;
+      _note = note;
+      _noteOk = ok;
+    });
   }
 
   @override
@@ -403,26 +272,29 @@ class _NamesViewState extends State<NamesView> with Editing, Follow {
           const SizedBox(height: 16),
           if (_fields != null)
             OutlinedButton(
-                onPressed: _saving ? null : () => _save(enabled: true),
+                onPressed: _saving
+                    ? null
+                    : () =>
+                        _change(tr('Saved.'), (f) => f['names_enabled'] = true)
+                            .then((_) => widget.onSaved?.call()),
                 child: Text(tr('Turn it on (takes a restart)'))),
+          if (_note != null) ...[const SizedBox(height: 8), _said()],
         ]),
       ));
     }
-    final all = r?.recent ?? const <NameDecision>[];
+    final want = _find.text.trim().toLowerCase();
     final recent = [
-      for (final d in all)
-        if (d.has(_wanted)) d
+      for (final d in r?.recent ?? const <NameDecision>[])
+        if (d.has(want)) d
     ];
-    String count(int found, int of) => found == of ? '$of' : '$found / $of';
     return Keys(
       find: _findFocus,
-      save: _dirty && !_saving && !widget.readOnly ? _save : null,
       child: CustomScrollView(slivers: [
         SliverPadding(
           padding: EdgeInsets.symmetric(horizontal: context.side),
           sliver: SliverList.list(children: [
-            BarHeading(tr('Names'),
-                trailing: Text(
+            FindHeading(tr('Names'),
+                said: Text(
                     _error != null && !widget.atRest
                         ? tr('no contact')
                         : tr('sorted at the DNS question'),
@@ -430,105 +302,28 @@ class _NamesViewState extends State<NamesView> with Editing, Follow {
                         fontSize: 12,
                         color: _error != null && !widget.atRest
                             ? context.stopped
-                            : context.inkSoft))),
-            if (r != null) _figures(r),
-            const SizedBox(height: 18),
-            Row(children: [
-              Expanded(
-                child: Field(
-                  key: const ValueKey('try-name'),
-                  controller: _find,
-                  focusNode: _findFocus,
-                  onChanged: (_) => setState(() {
-                    _tried = null;
-                    _sift();
-                  }),
-                  onFieldSubmitted: (_) => _ask(),
-                  decoration: InputDecoration(
-                      isDense: true,
-                      prefixIcon: const Icon(Icons.search, size: 18),
-                      hintText: context.narrow
-                          ? tr('Find')
-                          : tr('Find, or Enter to ask which way a name '
-                              'would go')),
-                ),
-              ),
-              const SizedBox(width: 10),
-              FilledButton(
-                  onPressed: widget.atRest ? null : _ask,
-                  child: Text(tr('Ask'))),
-            ]),
-            if (_tried != null)
-              Padding(
-                padding: const EdgeInsets.only(top: 8),
-                child: Text(_tried!,
-                    key: const ValueKey('tried'),
-                    style: TextStyle(fontSize: 13, color: context.ink)),
-              ),
-            const SizedBox(height: 14),
-            Wrap(
-                alignment: WrapAlignment.spaceBetween,
-                crossAxisAlignment: WrapCrossAlignment.center,
-                runSpacing: 8,
-                children: [
-                  SegmentedButton<bool>(
-                    showSelectedIcon: false,
-                    segments: [
-                      ButtonSegment(
-                          value: false,
-                          label: Text(
-                              '${tr('Recent')} ${count(recent.length, all.length)}')),
-                      ButtonSegment(
-                          value: true,
-                          label: Text(
-                              '${tr('Rules')} ${count(_found.length, _rules.length)}')),
-                    ],
-                    selected: {_ofRules},
-                    onSelectionChanged: (s) =>
-                        setState(() => _ofRules = s.first),
-                  ),
-                  if (_ofRules || _dirty)
-                    Row(mainAxisSize: MainAxisSize.min, children: [
-                      if (_dirty)
-                        TextButton(
-                            onPressed: _saving ? null : _loadRules,
-                            child: Text(tr('Reload'))),
-                      TextButton.icon(
-                          key: const ValueKey('add-rule'),
-                          onPressed:
-                              _fields == null || widget.readOnly ? null : _add,
-                          icon: const Icon(Icons.add, size: 18),
-                          label: Text(tr('Add a rule'))),
-                      const SizedBox(width: 6),
-                      FilledButton(
-                          key: const ValueKey('save-rules'),
-                          onPressed: _dirty && !_saving && !widget.readOnly
-                              ? _save
-                              : null,
-                          child: Text(tr('Save rules'))),
-                    ]),
+                            : context.inkSoft)),
+                field: const ValueKey('find-name'),
+                find: _find,
+                focus: _findFocus,
+                hint: tr('Find'),
+                changed: () => setState(() {}),
+                more: [
+                  if (widget.onRules != null) ...[
+                    const SizedBox(width: 8),
+                    TextButton(
+                        key: const ValueKey('rules'),
+                        onPressed: widget.onRules,
+                        child: Text(tr('Rules'))),
+                  ],
                 ]),
+            if (r != null) _figures(r),
             if (_note != null)
-              Padding(
-                padding: const EdgeInsets.only(top: 8),
-                child: Text(_note!,
-                    key: const ValueKey('names-note'),
-                    style: TextStyle(
-                        fontSize: 12,
-                        color: _noteOk ? context.inkSoft : context.stopped)),
-              ),
-            if (_ofRules)
-              Padding(
-                padding: const EdgeInsets.only(top: 8),
-                child: Text(
-                    tr('The most specific rule wins: an exact name, then the '
-                        'longest suffix, then a keyword.'),
-                    style: TextStyle(fontSize: 12, color: context.inkSoft)),
-              ),
-            const SizedBox(height: 10),
-            if ((_ofRules ? _found : recent).isEmpty)
+              Padding(padding: const EdgeInsets.only(top: 12), child: _said()),
+            const SizedBox(height: 14),
+            if (recent.isEmpty)
               Text(
-                  _wanted.isEmpty && !_ofRules
+                  want.isEmpty
                       ? tr('No names looked up yet.')
                       : tr('nothing found'),
                   style: TextStyle(color: context.inkFaint)),
@@ -536,37 +331,27 @@ class _NamesViewState extends State<NamesView> with Editing, Follow {
         ),
         SliverPadding(
           padding: EdgeInsets.fromLTRB(context.side, 0, context.side, 28),
-          sliver: _ofRules
-              ? SliverList.builder(
-                  itemCount: _found.length,
-                  itemBuilder: (context, i) => ReadOnly(
-                      on: widget.readOnly, child: _ruleRow(_found[i], i)))
-              : DecoratedSliver(
-                  decoration: BoxDecoration(
-                      color: context.board,
-                      borderRadius: BorderRadius.circular(12),
-                      border: Border.all(
-                          color: recent.isEmpty
-                              ? Colors.transparent
-                              : context.rule)),
-                  sliver: SliverList.separated(
-                      itemCount: recent.length,
-                      separatorBuilder: (context, _) =>
-                          Divider(height: 1, color: context.rule),
-                      itemBuilder: (context, i) => _decisionRow(recent[i])),
-                ),
+          sliver: DecoratedSliver(
+            decoration: BoxDecoration(
+                color: context.board,
+                borderRadius: BorderRadius.circular(12),
+                border: Border.all(
+                    color: recent.isEmpty ? Colors.transparent : context.rule)),
+            sliver: SliverList.separated(
+                itemCount: recent.length,
+                separatorBuilder: (context, _) =>
+                    Divider(height: 1, color: context.rule),
+                itemBuilder: (context, i) => _decisionRow(recent[i])),
+          ),
         ),
       ]),
     );
   }
 
-  /// One more rule, first, about what the find field says if it says anything.
-  void _add() => setState(() {
-        final rule = NameRule('suffix', _find.text.trim(), 'direct');
-        _rules.insert(0, rule);
-        _found = [rule, ..._found];
-        _ofRules = _dirty = true;
-      });
+  Widget _said() => Text(_note!,
+      key: const ValueKey('names-note'),
+      style: TextStyle(
+          fontSize: 12, color: _noteOk ? context.inkSoft : context.stopped));
 
   Widget _figures(NamesReport r) => FigureRow([
         (w) => Figure(
@@ -621,82 +406,9 @@ class _NamesViewState extends State<NamesView> with Editing, Follow {
                   })),
       ]);
 
-  Widget _ruleRow(NameRule rule, int i) {
-    final kind = DropdownButton<String>(
-      isExpanded: true,
-      value: rule.kind,
-      items: [
-        for (final k in NameRule.kinds)
-          DropdownMenuItem(value: k, child: Text(kindWord(k)))
-      ],
-      onChanged: (v) => setState(() {
-        rule.kind = v ?? rule.kind;
-        _dirty = true;
-      }),
-    );
-    final value = Field(
-      key: ValueKey('rule-value-$i'),
-      initialValue: rule.value,
-      decoration: InputDecoration(
-          isDense: true,
-          // A list is a file beside the config, or an address.
-          hintText: rule.kind == 'list' ? 'cn.txt · https://…' : 'example.com'),
-      onChanged: (v) => setState(() {
-        rule.value = v;
-        _dirty = true;
-      }),
-    );
-    final way = DropdownButton<String>(
-      isExpanded: true,
-      value: rule.verdict,
-      items: [
-        // The verdicts, then the configuration's lanes; and what the
-        // rule says now, whatever it is, so that it can be shown.
-        for (final v in {...NameRule.verdicts, ..._lanes, rule.verdict})
-          DropdownMenuItem(
-              value: v,
-              child: Text(wayWord(v), overflow: TextOverflow.ellipsis))
-      ],
-      onChanged: (v) => setState(() {
-        rule.verdict = v ?? rule.verdict;
-        _dirty = true;
-      }),
-    );
-    final away = IconButton(
-      tooltip: tr('Remove'),
-      icon: const Icon(Icons.close, size: 18),
-      onPressed: () => setState(() {
-        _rules.remove(rule);
-        _found = [..._found]..remove(rule);
-        _dirty = true;
-      }),
-    );
-    return Padding(
-      key: ObjectKey(rule),
-      padding: EdgeInsets.only(bottom: context.narrow ? 16 : 6),
-      child: context.narrow
-          ? Column(children: [
-              Row(children: [Expanded(child: value), away]),
-              Row(children: [
-                Expanded(child: kind),
-                const SizedBox(width: 20),
-                Expanded(child: way),
-                const SizedBox(width: 40),
-              ]),
-            ])
-          : Row(children: [
-              SizedBox(width: 120, child: kind),
-              const SizedBox(width: 10),
-              Expanded(child: value),
-              const SizedBox(width: 10),
-              SizedBox(width: 110, child: way),
-              away,
-            ]),
-    );
-  }
-
   Widget _decisionRow(NameDecision d) {
     final (word, tunnel) = verdictWords(d.verdict);
+    final own = ruleFor(d, rulesOf(_fields));
     // Through the tunnel is the line's colour; outside it, plain ink; a block,
     // the colour of a stop. The line colours include green, so "direct" must
     // not be the green of "running" too.
@@ -714,14 +426,17 @@ class _NamesViewState extends State<NamesView> with Editing, Follow {
               key: ValueKey('way:${d.name}'),
               text: d.lane.isEmpty ? word : '$word · ${d.lane}',
               color: color,
-              about: switch (ruleFor(d, _rules)) {
-                NameRule(kind: 'domain', :final value) => value,
-                final rule =>
-                  tr('{name} and all under it', {'name': rule.value})
-              },
-              ways: [...NameRule.verdicts, ..._lanes],
-              onWay:
-                  _fields == null || _saving ? null : (way) => _send(d, way)),
+              about: own.kind == 'domain'
+                  ? own.what
+                  : tr('{name} and all under it', {'name': own.what}),
+              ways: waysOf(_fields),
+              onWay: _fields == null || _saving || widget.readOnly
+                  ? null
+                  : (way) => _change('${own.what} → ${wayWord(way)}', (f) {
+                        final rules = rulesOf(f);
+                        sendSite(rules, d, way);
+                        f['route_rules'] = linesFrom(rules);
+                      })),
         ),
         const SizedBox(width: 14),
         Expanded(
@@ -752,12 +467,22 @@ class _NamesViewState extends State<NamesView> with Editing, Follow {
   }
 }
 
+/// The colour of a way: a block's is that of a stop.
+Color wayColor(BuildContext context, String way) => switch (way) {
+      'direct' => context.ink,
+      'block' => context.stopped,
+      'ask' => context.late,
+      _ => context.lineColor,
+    };
+
 /// Which way something goes, and a menu of the ways it could, [about] whom it
 /// is said at its top. Without [onWay] there is nothing to choose.
 class WayChip extends StatelessWidget {
   final String text, about;
   final Color color;
   final List<String> ways;
+  final String Function(String way) word;
+  final String? tip; // what the menu is for, where it is something else
   final ValueChanged<String>? onWay;
   const WayChip(
       {super.key,
@@ -765,6 +490,8 @@ class WayChip extends StatelessWidget {
       required this.color,
       required this.about,
       required this.ways,
+      this.word = wayWord,
+      this.tip,
       required this.onWay});
 
   @override
@@ -789,7 +516,7 @@ class WayChip extends StatelessWidget {
     );
     if (onWay == null) return chip;
     return PopupMenuButton<String>(
-      tooltip: tr('Choose which way it goes'),
+      tooltip: tip ?? tr('Choose which way it goes'),
       onSelected: onWay,
       itemBuilder: (context) => [
         PopupMenuItem(
@@ -798,7 +525,7 @@ class WayChip extends StatelessWidget {
             child: Text(about,
                 style: TextStyle(fontSize: 12, color: context.inkSoft))),
         for (final way in ways)
-          PopupMenuItem(value: way, height: 40, child: Text(wayWord(way))),
+          PopupMenuItem(value: way, height: 40, child: Text(word(way))),
       ],
       child: chip,
     );

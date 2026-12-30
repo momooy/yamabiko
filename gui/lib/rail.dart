@@ -1078,7 +1078,7 @@ class _Timetable extends StatelessWidget {
                       fontFeatures: const [FontFeature.tabularFigures()])),
           ]),
         ),
-        const _Heads(),
+        const _TrackHeads(),
         for (var i = 0; i < rows; i++)
           if (i < server.tracks.length)
             _TrackRow(server.tracks[i],
@@ -1105,6 +1105,7 @@ class Ruled extends StatelessWidget {
       context.board);
 
   final bool shaded;
+  final bool lined; // off from the row above it
   final Color hour;
   final Widget? number;
   final double tallest;
@@ -1112,65 +1113,84 @@ class Ruled extends StatelessWidget {
   const Ruled(
       {super.key,
       required this.shaded,
+      this.lined = false,
       required this.hour,
       this.number,
       this.tallest = height,
       this.child = const SizedBox.shrink()});
 
   @override
-  Widget build(BuildContext context) => Container(
-        // As tall as an empty row, and taller where larger text needs it.
-        constraints: BoxConstraints(minHeight: tallest),
-        color: shaded
-            ? context.lineColor.withValues(alpha: context.isNight ? 0.13 : 0.07)
-            : null,
-        child: Stack(alignment: Alignment.centerLeft, children: [
-          Positioned(
-              left: 0,
-              top: 0,
-              bottom: 0,
-              width: hours,
-              child: ColoredBox(color: hour, child: Center(child: number))),
-          Padding(
-              padding: const EdgeInsets.only(left: hours + 12, right: 12),
-              child: child),
-        ]),
+  Widget build(BuildContext context) => DecoratedBox(
+        decoration: BoxDecoration(
+            border: lined ? Border(top: BorderSide(color: context.rule)) : null),
+        child: Container(
+          // As tall as an empty row, and taller where larger text needs it.
+          constraints: BoxConstraints(minHeight: tallest),
+          color: shaded
+              ? context.lineColor
+                  .withValues(alpha: context.isNight ? 0.13 : 0.07)
+              : null,
+          child: Stack(alignment: Alignment.centerLeft, children: [
+            Positioned(
+                left: 0,
+                top: 0,
+                bottom: 0,
+                width: hours,
+                child: ColoredBox(color: hour, child: Center(child: number))),
+            Padding(
+                padding: const EdgeInsets.only(left: hours + 12, right: 12),
+                child: child),
+          ]),
+        ),
       );
 }
 
-/// What each column of a timetable is, once at its top, so that the figures
-/// under it stand alone.
-class _Heads extends StatelessWidget {
-  const _Heads();
+/// How many, in the column of hours.
+Text hourText(int n, Color color) => Text('$n',
+    style: TextStyle(fontSize: 12, fontWeight: FontWeight.w700, color: color));
+
+/// What each column of a table is, once at its top, so that what is under it
+/// stands alone.
+class Heads extends StatelessWidget {
+  final Widget? number;
+  final Widget child;
+  const Heads({super.key, this.number, required this.child});
 
   @override
-  Widget build(BuildContext context) {
-    Text head(String text, Color color) => Text(text,
+  Widget build(BuildContext context) => DefaultTextStyle.merge(
         maxLines: 1,
         overflow: TextOverflow.ellipsis,
-        style: TextStyle(fontSize: 10, height: 1.2, color: color));
-    return DecoratedBox(
-      decoration: BoxDecoration(
-          border: Border(
-              bottom: BorderSide(
-                  color: context.lineColor.withValues(alpha: 0.45)))),
-      child: Ruled(
-        shaded: false,
-        tallest: 19,
-        hour: context.lineColor,
-        number: head(tr('Track'), Theme.of(context).colorScheme.onPrimary),
-        child: Row(children: [
-          SizedBox(
-              width: _TrackRow.figures,
-              child: head('${tr('Round trip')} ms', context.inkSoft)),
-          SizedBox(
-              width: _TrackRow.words,
-              child: head(tr('State'), context.inkSoft)),
-          Expanded(child: head(tr('last 2 minutes'), context.inkSoft)),
-        ]),
-      ),
-    );
-  }
+        style: TextStyle(fontSize: 10, height: 1.2, color: context.inkSoft),
+        child: Ruled(
+            shaded: false,
+            tallest: 19,
+            hour: context.lineColor,
+            number: number,
+            child: child),
+      );
+}
+
+class _TrackHeads extends StatelessWidget {
+  const _TrackHeads();
+
+  @override
+  Widget build(BuildContext context) => DecoratedBox(
+        decoration: BoxDecoration(
+            border: Border(
+                bottom: BorderSide(
+                    color: context.lineColor.withValues(alpha: 0.45)))),
+        child: Heads(
+          number: Text(tr('Track'),
+              style: TextStyle(color: Theme.of(context).colorScheme.onPrimary)),
+          child: Row(children: [
+            SizedBox(
+                width: _TrackRow.figures,
+                child: Text('${tr('Round trip')} ms')),
+            SizedBox(width: _TrackRow.words, child: Text(tr('State'))),
+            Expanded(child: Text(tr('last 2 minutes'))),
+          ]),
+        ),
+      );
 }
 
 class _TrackRow extends StatelessWidget {
@@ -1348,9 +1368,13 @@ class Lane {
   final bool closed;
   final double loss; // 0..1, as that node's session measures it
   final int refused; // packets refused while it was closed
+  final List<String> among; // the nodes that it goes by the nearest of
+  final bool own; // it is a node's own, for the rules that name that
   const Lane(
       {required this.name,
       required this.exit,
+      this.among = const [],
+      this.own = false,
       this.on = '',
       this.closed = false,
       this.loss = 0,
@@ -1363,6 +1387,8 @@ class Lane {
         closed: j['closed'] == true,
         loss: (j['loss'] as num?)?.toDouble() ?? 0,
         refused: (j['refused'] as num?)?.toInt() ?? 0,
+        among: [for (final e in (j['among'] as List?) ?? const []) '$e'],
+        own: j['own'] == true,
       );
 
   /// A closed lane carries nothing; one still on another node than the one
@@ -1419,6 +1445,9 @@ class LaneBoard extends StatelessWidget {
     Widget state(Lane l, double size) => Text.rich(
         TextSpan(children: [
           TextSpan(text: l.state),
+          if (l.among.length > 1)
+            TextSpan(
+                text: '  ·  ${tr('nearest of {n}', {'n': l.among.length})}'),
           if (l.figure != null)
             TextSpan(
                 text: '  ·  ${l.figure}',
@@ -1496,7 +1525,10 @@ class LaneBoard extends StatelessWidget {
                         onChanged: onSet == null || busy != null
                             ? null
                             : (e) {
-                                if (e != null && e != lanes[i].exit) {
+                                // (Of several it is to be that one alone.)
+                                if (e != null &&
+                                    (e != lanes[i].exit ||
+                                        lanes[i].among.length > 1)) {
                                   onSet!(lanes[i].name, e);
                                 }
                               },
@@ -1836,6 +1868,7 @@ class RestartNotice extends StatelessWidget {
 
   /// What it says and what its button does, where it is another reason.
   final String? says, does;
+  final IconData icon;
 
   /// What it says is under way.
   final bool busy;
@@ -1845,6 +1878,7 @@ class RestartNotice extends StatelessWidget {
       this.onDismiss,
       this.says,
       this.does,
+      this.icon = Icons.restart_alt,
       this.busy = false});
 
   @override
@@ -1875,7 +1909,7 @@ class RestartNotice extends StatelessWidget {
           if (onRestart != null)
             FilledButton.tonalIcon(
                 onPressed: onRestart,
-                icon: const Icon(Icons.restart_alt, size: 18),
+                icon: Icon(icon, size: 18),
                 label: Text(does ?? tr('Restart service'))),
           // As tall with nothing to press.
           onDismiss == null

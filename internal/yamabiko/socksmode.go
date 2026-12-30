@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"log"
 	"net"
+	"net/netip"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -89,13 +90,20 @@ func (d streamDialer) DialContext(ctx context.Context, network, addr string) (ne
 	return d.fallback.DialContext(ctx, network, addr)
 }
 
+// proxyResolver is the one that a proxy asks through the tunnel, where it has to know an address itself.
+func proxyResolver(d *conf.Doc) (netip.Addr, error) {
+	return parseIPv4ConfigAddr("apps.smart-dns", d.Str("apps.smart-dns", defaultProxyDNS), defaultProxyDNS)
+}
+
+const defaultProxyDNS = "1.1.1.1"
+
 // newOriginator is the netstack that originates each proxied connection's IP
 // packets out over the tunnel where the exit takes no streams, and what bridges
 // it to a client. It runs until ctx is done, and is then to be closed.
 func newOriginator(ctx context.Context, doc *conf.Doc) (*netstack.Originator, *originatorApp, error) {
 	localPfx, local6 := tunAddrs(doc) // validated at startup
 
-	resolver, err := parseIPv4ConfigAddr("apps.smart-dns", doc.Str("apps.smart-dns", "1.1.1.1"), "1.1.1.1")
+	resolver, err := proxyResolver(doc)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -231,7 +239,7 @@ func runSocksMode(parent context.Context, doc *conf.Doc, cfg relay.Config, addrs
 		return err
 	}
 	access.Logf = logf
-	inbound := socks.NewServer(ln, bookedDialer{dialer, view, socks.Client, func(string) flows.Way {
+	inbound := socks.NewServer(ln, bookedDialer{dialer, view, socks.Client, func(flowKey) flows.Way {
 		return flows.Way{Exit: exitNames[max(0, min(client.ActiveServer(), len(exitNames)-1))]}
 	}})
 	if err := inbound.SetAccess(access); err != nil {

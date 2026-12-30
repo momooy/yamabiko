@@ -14,31 +14,27 @@ import 'editing.dart';
 import 'l10n.dart';
 import 'machines.dart';
 import 'main.dart';
-import 'namespage.dart' show wayWord;
 import 'phone.dart';
 import 'rail.dart';
+import 'rules.dart';
+import 'ruletable.dart';
 import 'theme.dart';
 
 /// The sections of the form, in the order the page lists them.
 enum SettingsSection { servers, routing, names, mode, wire, repair, upkeep }
 
-/// Two things that belong together and are edited in a row: an exit's name
-/// and address, a lane and its node, a range and where it goes.
+/// An exit's name and address, which are edited in a row.
 class Pair {
   String a, b;
   Pair(this.a, this.b);
 }
 
-/// A route.rules line as a rule about addresses, (range, where it goes); null
-/// for a rule about names, which the Names page edits.
-Pair? addressRule(String line) {
-  final parts = line.split(',');
-  if (parts.length != 3) return null;
-  if (!const {'cidr', 'ip-cidr', 'ip'}
-      .contains(parts[0].trim().toLowerCase())) {
-    return null;
-  }
-  return Pair(parts[1].trim(), parts[2].trim().toLowerCase());
+/// A lane, and the servers that it is set to.
+class LaneSet {
+  String name;
+  String called; // by the rules
+  final List<String> servers;
+  LaneSet(this.name, this.servers) : called = name;
 }
 
 /// A length of time as the file writes it, taken apart: "15s" is (15, "s"),
@@ -94,12 +90,15 @@ String? nodeProblem(Map<String, dynamic> n) {
   return null;
 }
 
-/// What there is to say of the site a visit goes to, [cut] being those that
-/// the network does not let through.
-String siteHelp(Object? site, Object? cut) =>
-    cut is List && cut.contains('${site ?? ''}'.trim())
-        ? tr('The network cuts this one off: another is visited.')
-        : tr('Empty: chosen, and changed where the network cuts it off.');
+/// What there is to say of the site a visit goes to, or of several, [cut]
+/// being those that the network does not let through.
+String siteHelp(Object? site, Object? cut) {
+  final sites = '${site ?? ''}'.split(RegExp(r'[,\s]+')).where((s) => s != '');
+  return cut is List && sites.isNotEmpty && sites.every(cut.contains)
+      ? tr('The network cuts this one off: another is visited.')
+      : tr('Empty: chosen, and changed where the network cuts it off. Of '
+          'several, with commas, one that gets through is used.');
+}
 
 /// What a session can be dressed as: one of these, since the last leaves the
 /// obfuscation nothing to hide.
@@ -109,6 +108,13 @@ Map<String, String> disguises() => {
       'look': tr('As a visit to a site'),
     };
 
+/// What a session can go over.
+Map<String, String> transports() => {
+      'udp': 'UDP',
+      'faketcp': tr('Fake-TCP'),
+      'faketcp-auto': tr('UDP, or fake-TCP where it is faster'),
+    };
+
 /// The name a visit to a site goes by over [transport]: QUIC where it opens
 /// over UDP, TLS where it opens under TCP headers.
 String lookOver(String transport) => transport == 'faketcp' ? 'tls' : 'quic';
@@ -116,11 +122,15 @@ String lookOver(String transport) => transport == 'faketcp' ? 'tls' : 'quic';
 /// Whether fake-TCP goes by a driver here, which has to be fetched.
 bool fakeTcpByDriver = Platform.isWindows;
 
-/// What choosing [transport] takes on this system; null for nothing.
-String? takenBy(String transport) => fakeTcpByDriver && transport != 'udp'
-    ? tr('It needs WinDivert\'s two files beside yamabiko.exe, and a game\'s '
-        'anti-cheat may refuse its driver.')
-    : null;
+/// What choosing [transport] takes, at the server and on this system; null for nothing.
+String? takenBy(String transport) => transport == 'udp'
+    ? null
+    : [
+        tr('The server has to run with -transport auto.'),
+        if (fakeTcpByDriver)
+          tr('It needs WinDivert\'s two files beside yamabiko.exe, and a game\'s '
+              'anti-cheat may refuse its driver.')
+      ].join('\n');
 
 class SettingsView extends StatefulWidget {
   final Api api;
@@ -136,6 +146,15 @@ class SettingsView extends StatefulWidget {
   /// Goes to what yamabiko says, where that has no tab.
   final VoidCallback? onLog;
 
+  /// The section to be shown, and the credit return once it is: there is room
+  /// for another.
+  final SettingsSection? section;
+  final VoidCallback? onSection;
+
+  /// The servers that it runs with, and the rules that failed there.
+  final Exits exits;
+  final Map<String, String> failed;
+
   /// yamabiko is a service of Windows, whose control address is its own.
   final bool service;
   final bool readOnly;
@@ -147,6 +166,10 @@ class SettingsView extends StatefulWidget {
       this.link,
       this.onTaken,
       this.onLog,
+      this.section,
+      this.onSection,
+      this.exits = const Exits(),
+      this.failed = const {},
       this.onSaved});
   @override
   State<SettingsView> createState() => _SettingsViewState();
@@ -186,8 +209,8 @@ class _SettingsViewState extends State<SettingsView> with Editing {
   List<Map<String, dynamic>> _nodes = [];
   bool _nodesAsFields = false; // the core gave the nodes taken apart
   List<String> _links = []; // links given whole, to add
-  List<Pair> _lanes = [];
-  List<Pair> _addrRules = [];
+  List<LaneSet> _lanes = [];
+  List<Rule> _rules = []; // all of them, in their order
   String _dnsMode = 'default';
   List<String> _dnsOwn = [];
   String _windowMode = 'auto', _windowLo = '', _windowHi = '';
@@ -200,7 +223,17 @@ class _SettingsViewState extends State<SettingsView> with Editing {
   @override
   void initState() {
     super.initState();
+    _goes();
     _load().then((_) => _linked());
+  }
+
+  /// Shows the section that was asked for.
+  void _goes() {
+    if (widget.section case final to?) {
+      _section = to;
+      _rawMode = false;
+      widget.onSection?.call();
+    }
   }
 
   /// Asks about a link that came from outside.
@@ -224,6 +257,7 @@ class _SettingsViewState extends State<SettingsView> with Editing {
   @override
   void didUpdateWidget(SettingsView old) {
     super.didUpdateWidget(old);
+    _goes();
     if (widget.link != null && widget.link != old.link) {
       WidgetsBinding.instance.addPostFrameCallback((_) => _linked());
     }
@@ -270,13 +304,10 @@ class _SettingsViewState extends State<SettingsView> with Editing {
       ];
       _links = _nodesAsFields ? [] : _strs(f['nodes']);
       _lanes = [
-        for (final e in ((f['lanes'] as Map?) ?? const {}).entries)
-          Pair('${e.key}', '${e.value}')
+        for (final MapEntry(:key, :value) in lanesOf(f).entries)
+          LaneSet(key, value)
       ];
-      _addrRules = [
-        for (final l in _strs(f['route_rules']))
-          if (addressRule(l) case final r?) r
-      ];
+      _rules = rulesOf(f);
       final dns = _strs(f['dns']);
       final usual = _strs(_defaults['dns']);
       _dnsMode = dns.isEmpty
@@ -357,26 +388,21 @@ class _SettingsViewState extends State<SettingsView> with Editing {
     if (!_startable.contains(active) && insideExit(active) == null) {
       out['active'] = '';
     }
-    final lanes = <String, String>{};
+    final lanes = <String, List<String>>{};
     for (final l in _lanes) {
-      if (l.a.trim().isEmpty && l.b.trim().isEmpty) continue;
-      if (l.a.trim().isEmpty || l.b.trim().isEmpty) {
+      if (l.name.trim().isEmpty && l.servers.isEmpty) continue;
+      if (l.name.trim().isEmpty || l.servers.isEmpty) {
         throw _Problem(
             SettingsSection.routing, tr('A lane needs a name and a server.'));
       }
-      lanes[l.a.trim()] = l.b.trim();
+      lanes[l.name.trim()] = l.servers;
     }
     if (lanes.isEmpty) {
       out.remove('lanes');
     } else {
-      out['lanes'] = lanes;
+      out['lanes'] = lanesFrom(lanes);
     }
-    out['route_rules'] = [
-      for (final r in _addrRules)
-        if (r.a.trim().isNotEmpty) 'cidr,${r.a.trim()},${r.b}',
-      for (final l in _strs(_f['route_rules']))
-        if (l.trim().isNotEmpty && addressRule(l) == null) l,
-    ];
+    out['route_rules'] = linesFrom(_rules);
     out['dns'] = switch (_dnsMode) {
       'system' => <String>[],
       'own' => _dnsOwn,
@@ -428,28 +454,6 @@ class _SettingsViewState extends State<SettingsView> with Editing {
     }
   }
 
-  // The rules about addresses are this page's and those about names the names
-  // page's, in one list: a save takes each by itself.
-  Map<String, dynamic> _parted(Map<String, dynamic> f) {
-    final rules = _strs(f['route_rules']);
-    return {
-      ...f,
-      'route_rules': [
-        for (final l in rules)
-          if (addressRule(l) != null) l
-      ],
-      'name_rules': [
-        for (final l in rules)
-          if (addressRule(l) == null) l
-      ],
-    };
-  }
-
-  Map<String, dynamic> _joined(Map<String, dynamic> f) => {
-        ...f,
-        'route_rules': [...f['route_rules'], ...f['name_rules']]
-      }..remove('name_rules');
-
   SettingsSection _sectionOf(String key) => switch (key) {
         'tun_mtu' => SettingsSection.mode,
         'fec_gen' || 'fec_min' => SettingsSection.repair,
@@ -471,11 +475,11 @@ class _SettingsViewState extends State<SettingsView> with Editing {
     // What was written is read again: links given whole come back as
     // servers, and a password set is no longer in the form.
     await _write(() async {
-      final sent = _joined(withChanges(
-          _parted(await widget.api.getFields()
-            ..remove('defaults')),
-          read: _parted(_given),
-          edited: _parted(out)));
+      final sent = withChanges(
+          await widget.api.getFields()
+            ..remove('defaults'),
+          read: _given,
+          edited: out);
       final note = await widget.api.saveFields(sent, anew: true);
       // What the next save is compared with, should it not be read again.
       _given = sent;
@@ -510,7 +514,7 @@ class _SettingsViewState extends State<SettingsView> with Editing {
       if (reload) await _load(keepNote: true);
     } catch (e) {
       if (!mounted) return;
-      _tell('$e', ok: false);
+      _tell(ruleAndWhy('$e'), ok: false);
     } finally {
       if (mounted) setState(() => _saving = false);
     }
@@ -781,37 +785,40 @@ class _SettingsViewState extends State<SettingsView> with Editing {
     return FormTheme(child: _sections());
   }
 
+  // A settings column reads best at a width a line of help fits: wider, and a
+  // row is a label at one edge and a switch at the other.
+  static const double _widest = 860;
+
   Widget _sections() {
     return LayoutBuilder(builder: (context, box) {
       final wide = box.maxWidth >= 760;
-      final body = ListView(
-        key: ValueKey('section:${_section.name}'),
-        padding: const EdgeInsets.only(bottom: 12),
-        children: [
-          // A settings column reads best at a width a line of help fits:
-          // wider, and a row is a label at one edge and a switch at the other.
-          Align(
-            alignment: Alignment.topLeft,
-            child: ConstrainedBox(
-              constraints: const BoxConstraints(maxWidth: 860),
-              child: ReadOnly(
-                on: widget.readOnly,
-                child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.stretch,
-                    children: switch (_section) {
-                      SettingsSection.servers => _servers(),
-                      SettingsSection.routing => _routing(),
-                      SettingsSection.names => _names(),
-                      SettingsSection.mode => _mode(),
-                      SettingsSection.wire => _wire(),
-                      SettingsSection.repair => _repair(),
-                      SettingsSection.upkeep => _upkeep(),
-                    }),
-              ),
-            ),
+      final groups = Align(
+        alignment: Alignment.topLeft,
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(maxWidth: _widest),
+          child: ReadOnly(
+            on: widget.readOnly,
+            child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: switch (_section) {
+                  SettingsSection.servers => _servers(),
+                  SettingsSection.routing => _routing(),
+                  SettingsSection.names => _names(),
+                  SettingsSection.mode => _mode(),
+                  SettingsSection.wire => _wire(),
+                  SettingsSection.repair => _repair(),
+                  SettingsSection.upkeep => _upkeep(),
+                }),
           ),
-        ],
+        ),
       );
+      final body =
+          CustomScrollView(key: ValueKey('section:${_section.name}'), slivers: [
+        if (_section == SettingsSection.routing)
+          SliverConstrainedCrossAxis(maxExtent: _widest, sliver: _table()),
+        SliverToBoxAdapter(child: groups),
+        const SliverToBoxAdapter(child: SizedBox(height: 12)),
+      ]);
       if (!wide) {
         return Column(
             crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -1080,8 +1087,11 @@ class _SettingsViewState extends State<SettingsView> with Editing {
         if (was != now) {
           if ('${_f['active'] ?? ''}' == was) _f['active'] = now;
           for (final l in _lanes) {
-            if (l.b == was) l.b = now;
+            if (l.servers.indexOf(was) case final i when i >= 0) {
+              l.servers[i] = now;
+            }
           }
+          _rename(was, now);
         }
         _nodes[at] = spec;
       }
@@ -1290,7 +1300,159 @@ class _SettingsViewState extends State<SettingsView> with Editing {
 
   List<String> get _nodeNames => [for (final n in _nodes) '${n['name']}'];
 
+  /// The rules that end in [was], a lane's name or a server's, end in [now].
+  void _rename(String was, String now) {
+    for (final r in _rules) {
+      if (r.way.toLowerCase() == was.toLowerCase()) r.way = now;
+    }
+  }
+
+  /// All rules, in their order.
+  Widget _table() {
+    final asks = _defaults['kinds'] is List && !_proxyMode && !widget.readOnly;
+    final home = '${_f['domestic'] ?? ''}'.toLowerCase();
+    return RuleTable(
+        rules: _rules,
+        home: home == 'none' || _proxyMode || !kindsOf(_f).contains('country')
+            ? ''
+            : home,
+        choices: RuleChoices(kinds: [
+          for (final k in kindsOf(_f))
+            if (k != 'device' || _f['gateway_enabled'] == true) k
+        ], lanes: [
+          for (final l in _lanes)
+            if (l.name.trim().isNotEmpty) l.name.trim()
+        ], servers: [
+          ..._nodeNames,
+          // A machine of the network may take what others send out.
+          for (final e in widget.exits.all)
+            if (insideExit(e) != null) e
+        ], first: asksFirst(_f), exits: widget.exits),
+        failed: widget.failed,
+        readOnly: widget.readOnly,
+        gateway: _f['gateway_enabled'] == true,
+        changed: () => setState(() {}),
+        programs: _running,
+        // On a phone it is asked by the rules in force: those here are the
+        // application's to keep.
+        attempt: !asks
+            ? null
+            : (trial) =>
+                widget.api.tryRoute(trial.query, _phone ? null : _compose()),
+        check: (rule, was) async =>
+            asks && !_phone ? await _against(rule, was) : null);
+  }
+
+  /// What the core has against the table with [rule] in it. Any connection does
+  /// for the driver: it is the table that is looked at.
+  Future<String?> _against(Rule rule, Rule? was) async {
+    final rules = [..._rules];
+    was == null ? putRule(rules, rule) : rules[rules.indexOf(was)] = rule;
+    try {
+      final f = _compose()..['route_rules'] = linesFrom(rules);
+      await widget.api.tryRoute({'name': 'example.com'}, f);
+    } on Refused catch (e) {
+      // It may be another that it does not take: that is said at the save.
+      final (line, _) = fault(e.why);
+      final said = Rule.parse(line);
+      return said.kind == rule.kind && said.what == rule.what ||
+              line.isEmpty && e.why.contains('"${rule.way}"')
+          ? e.why
+          : null;
+    } catch (_) {/* nobody can say: the save does */}
+    return null;
+  }
+
+  Future<List<String>> _running() => widget.api.connections().then(
+      (all) => {for (final c in all) '${(c as Map)['app'] ?? ''}'}
+          .where((p) => p.isNotEmpty && programRules(_rules, p).isEmpty)
+          .toList()
+        ..sort(),
+      onError: (_) => <String>[]);
+
+  /// A lane: its name, and its servers. One is changed by choosing another in
+  /// its place; of several the lane goes by the nearest.
+  Widget _lane(LaneSet lane) {
+    Widget choice(String key, Widget child, ValueChanged<String> set) =>
+        PopupMenuButton<String>(
+            key: ValueKey(key),
+            tooltip: tr('a server'),
+            onSelected: (v) => setState(() => set(v)),
+            itemBuilder: (_) => [
+                  for (final n in _nodeNames)
+                    if (!lane.servers.contains(n))
+                      PopupMenuItem(value: n, child: Text(n))
+                ],
+            child: child);
+    return Padding(
+      key: ObjectKey(lane),
+      padding: const EdgeInsets.fromLTRB(14, 6, 8, 6),
+      child: Row(children: [
+        _wide(
+          200,
+          Field(
+            initialValue: lane.name,
+            decoration: InputDecoration(isDense: true, hintText: tr('name')),
+            onChanged: (v) => setState(() {
+              // The rules that name it go on naming it, but not while what is
+              // typed is another lane's name.
+              final now = v.trim();
+              if (now.isNotEmpty &&
+                  !_lanes.any((l) => l != lane && l.name.trim() == now)) {
+                _rename(lane.called, now);
+                lane.called = now;
+              }
+              lane.name = v;
+            }),
+          ),
+        ),
+        const SizedBox(width: 10),
+        Icon(Icons.arrow_forward, size: 16, color: context.inkFaint),
+        const SizedBox(width: 10),
+        Expanded(
+          child: Wrap(
+              spacing: 6,
+              runSpacing: 6,
+              crossAxisAlignment: WrapCrossAlignment.center,
+              children: [
+                for (final (i, s) in lane.servers.indexed)
+                  choice(
+                      'lane-node:${lane.name}:$s',
+                      Chip(
+                          label: Text(const Exits().words(s)),
+                          onDeleted: () =>
+                              setState(() => lane.servers.removeAt(i))),
+                      (v) => lane.servers[i] = v),
+                choice(
+                    'lane-add:${lane.name}',
+                    Padding(
+                        padding: const EdgeInsets.all(8),
+                        child: lane.servers.isEmpty
+                            ? Text(tr('a server'),
+                                style: TextStyle(color: context.lineColor))
+                            : Icon(Icons.add,
+                                size: 18, color: context.inkSoft)),
+                    lane.servers.add),
+              ]),
+        ),
+        _remove(() => setState(() => _lanes.remove(lane))),
+      ]),
+    );
+  }
+
   List<Widget> _routing() => [
+        Group(
+            title: tr('Lanes'),
+            note: _phone
+                ? tr('A name for a server that rules go by, or for the nearest '
+                    'of several.')
+                : tr('A name for a server that rules go by, or for the nearest '
+                    'of several. It needs servers and the adapter.'),
+            children: [
+              for (final l in _lanes) _lane(l),
+              _addButton('add-lane', tr('Add a lane'),
+                  () => setState(() => _lanes.add(LaneSet('', [])))),
+            ]),
         Group(title: tr('What stays off the tunnel'), children: [
           _choice(
               'domestic',
@@ -1330,100 +1492,9 @@ class _SettingsViewState extends State<SettingsView> with Editing {
                   'kept, and fetched again once it is this old. 0 fetches a '
                   'list once and keeps it.'),
               whenEmpty: '${_defaults['route_refresh'] ?? ''}'),
+          if (_defaults['route_geosite'] case final String from)
+            _text('route_geosite', tr('Categories are from'), null, hint: from),
         ]),
-        Group(
-            title: tr('Rules about addresses'),
-            note: tr('Rules about names are on the Names page.'),
-            children: [
-              for (final r in _addrRules)
-                Padding(
-                  key: ObjectKey(r),
-                  padding: const EdgeInsets.fromLTRB(14, 6, 8, 6),
-                  child: Row(children: [
-                    Expanded(
-                      child: Field(
-                        initialValue: r.a,
-                        decoration: const InputDecoration(
-                            isDense: true, hintText: '203.0.113.0/24'),
-                        onChanged: (v) => r.a = v,
-                      ),
-                    ),
-                    const SizedBox(width: 10),
-                    Icon(Icons.arrow_forward,
-                        size: 16, color: context.inkFaint),
-                    const SizedBox(width: 10),
-                    _dropdown(
-                        r.b,
-                        {
-                          for (final v in [
-                            'direct',
-                            'proxy',
-                            'smart',
-                            for (final l in _lanes)
-                              if (l.a.trim().isNotEmpty) l.a.trim(),
-                          ])
-                            v: wayWord(v)
-                        },
-                        (v) => setState(() => r.b = v),
-                        width: context.narrow ? 128 : 170),
-                    _remove(() => setState(() => _addrRules.remove(r))),
-                  ]),
-                ),
-              _addButton('add-address-rule', tr('Add a rule'),
-                  () => setState(() => _addrRules.add(Pair('', 'direct')))),
-            ]),
-        Group(
-            title: tr('Lanes'),
-            note: _phone
-                ? tr('A rule that ends in a lane\'s name goes by that lane\'s '
-                    'server.')
-                : tr('A rule that ends in a lane\'s name goes by that lane\'s '
-                    'server. Lanes need servers and the adapter.'),
-            children: [
-              for (final l in _lanes)
-                Padding(
-                  key: ObjectKey(l),
-                  padding: const EdgeInsets.fromLTRB(14, 6, 8, 6),
-                  child: Row(children: [
-                    _wide(
-                      200,
-                      Field(
-                        initialValue: l.a,
-                        decoration: InputDecoration(
-                            isDense: true, hintText: tr('name')),
-                        onChanged: (v) => setState(() => l.a = v),
-                      ),
-                    ),
-                    const SizedBox(width: 10),
-                    Icon(Icons.arrow_forward,
-                        size: 16, color: context.inkFaint),
-                    const SizedBox(width: 10),
-                    Expanded(
-                      child: DropdownButtonFormField<String>(
-                        key: ValueKey('lane-node:${l.a}'),
-                        isExpanded: true,
-                        initialValue: l.b.isEmpty ? null : l.b,
-                        hint: Text(tr('a server')),
-                        decoration: const InputDecoration(isDense: true),
-                        items: [
-                          for (final n in {
-                            ..._nodeNames,
-                            if (l.b.isNotEmpty) l.b
-                          })
-                            DropdownMenuItem(
-                                value: n,
-                                child: Text(const Exits().words(n),
-                                    overflow: TextOverflow.ellipsis))
-                        ],
-                        onChanged: (v) => setState(() => l.b = v ?? l.b),
-                      ),
-                    ),
-                    _remove(() => setState(() => _lanes.remove(l))),
-                  ]),
-                ),
-              _addButton('add-lane', tr('Add a lane'),
-                  () => setState(() => _lanes.add(Pair('', '')))),
-            ]),
         Group(
             title:
                 _phone ? tr('Who is asked') : tr('Resolvers for the adapter'),
@@ -1464,9 +1535,7 @@ class _SettingsViewState extends State<SettingsView> with Editing {
   List<Widget> _names() => [
         Group(
             title: tr('Sorting names'),
-            note: _phone
-                ? tr('Rules about names are on the Names page.')
-                : tr('With the adapter only. The rules are on the Names page.'),
+            note: _phone ? null : tr('With the adapter only.'),
             children: [
               _switch('names_enabled', tr('Sort names'),
                   tr('Off: by address alone.'),
@@ -1525,12 +1594,7 @@ class _SettingsViewState extends State<SettingsView> with Editing {
         ]),
       ];
 
-  /// What mode says; without it, a proxy where an address is set for one.
-  bool get _proxyMode => switch (_f['mode']) {
-        'proxy' => true,
-        'adapter' => false,
-        _ => '${_f['socks_listen'] ?? ''}'.trim().isNotEmpty,
-      };
+  bool get _proxyMode => proxyMode(_f);
 
   List<Widget> _mode() => [
         if (!_phone)
@@ -1581,6 +1645,9 @@ class _SettingsViewState extends State<SettingsView> with Editing {
                     'devices on its private networks too: the Devices page '
                     'gives each a key.'),
                 hint: '127.0.0.1:1080'),
+            _text('apps_smart_dns', tr('Where names are asked'),
+                tr('Asked through the tunnel.'),
+                hint: '1.1.1.1'),
             _list('socks_allow', tr('Networks served beside the private ones'),
                 tr('Beyond the private networks a key is always asked.'),
                 hint: '100.64.0.0/10'),
@@ -1701,13 +1768,7 @@ class _SettingsViewState extends State<SettingsView> with Editing {
                 help: takenBy(transport) ??
                     tr('UDP unless the path does not pass it.'),
                 control: _dropdown(
-                    transport,
-                    {
-                      'udp': 'UDP',
-                      'faketcp': tr('Fake-TCP'),
-                      'faketcp-auto': tr('UDP, or fake-TCP where it is faster'),
-                    },
-                    (v) => dress(disguise, v),
+                    transport, transports(), (v) => dress(disguise, v),
                     key: ValueKey('set:transport#$_loads'))),
           Setting(
               label: tr('Disguise'),
@@ -1740,6 +1801,13 @@ class _SettingsViewState extends State<SettingsView> with Editing {
                 'connections go on across it. Empty: 15 minutes for one that '
                 'looks like a visit to a site, never for another. 0: never.'),
             whenEmpty: looks ? '15m' : ''),
+        if (looks)
+          _switch(
+              'renew_flows',
+              tr('When a flow is cut, go on by another'),
+              tr('Some networks end each after a few dozen packets. Off, the '
+                  'session is made anew.'),
+              whenAbsent: true),
         _duration('keepalive', tr('Keepalive every'),
             tr('What an idle session sends so that the path keeps it.')),
         _number('mtu', tr('Largest datagram'), null, unit: 'B'),
@@ -2355,14 +2423,8 @@ class _NodeDialogState extends State<NodeDialog> {
                           helperText: takenBy(transport),
                           helperMaxLines: 3),
                       items: [
-                        const DropdownMenuItem(
-                            value: 'udp', child: Text('UDP')),
-                        DropdownMenuItem(
-                            value: 'faketcp', child: Text(tr('Fake-TCP'))),
-                        DropdownMenuItem(
-                            value: 'faketcp-auto',
-                            child: Text(
-                                tr('UDP, or fake-TCP where it is faster'))),
+                        for (final t in transports().entries)
+                          DropdownMenuItem(value: t.key, child: Text(t.value)),
                       ],
                       onChanged: (v) {
                         _n['transport'] = v ?? transport;

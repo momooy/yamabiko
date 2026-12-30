@@ -84,8 +84,8 @@ func (n *meshNode) begins(m *member) {
 		x.Keeper = n.keeper
 	}
 	if n.finds {
-		x.Find = &relay.Finder{Known: m.dir.Table(), Keep: m.dir.KeepTable, Names: n.lookup}
-		if n.dev != "" && netstack.BindControl(0, "") == nil { // the routes alone say where it goes
+		x.Find = &relay.Finder{Known: m.dir.Table(), Keep: m.dir.KeepTable, Names: n.lookup, Seldom: n.dev == ""} // a phone's
+		if n.dev != "" && netstack.BindControl(0, "") == nil {                                                    // the routes alone say where it goes
 			x.Find.Beside = n.goesBeside
 		}
 	}
@@ -410,6 +410,9 @@ func (n *meshNode) sharedView() []map[string]any {
 		st := xs[i].State()
 		me := st.Nodes[slices.IndexFunc(st.Nodes, func(n mesh.Node) bool { return n.ID == st.Self })]
 		v["as"] = me.Cert.Name
+		for _, why := range st.Lost {
+			v["lost"] = why
+		}
 		switch {
 		case me.Cert.Can&mesh.Revoked != 0:
 			v["state"] = meshOut

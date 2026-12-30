@@ -4,9 +4,8 @@ package yamabiko
 
 import (
 	"context"
-	"encoding/binary"
 	"errors"
-	"net/netip"
+	"maps"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -35,7 +34,7 @@ type tunMux struct {
 	mu        sync.Mutex
 	active    *tunPort
 	place     tunPlacer
-	flows     map[muxFlow]*muxEntry
+	flows     map[flowKey]*muxEntry // the scoreboard: what is under way, and by which port
 	lastSweep time.Time
 
 	wmu  sync.Mutex // the routers' inbound side, and the device, one writer at a time
@@ -60,15 +59,10 @@ type tunPort struct {
 // which may be about a name that goes another way than the last.
 type tunPlacer func(pkt []byte) (p *tunPort, placed bool)
 
-type muxFlow struct {
-	proto    uint8
-	src, dst netip.AddrPort
-}
-
 type muxEntry struct {
 	port     *tunPort
 	last     time.Time
-	closing  bool // a FIN or RST went by
+	closing  bool // its eop went by
 	began    time.Time
 	up, down uint64 // bytes, headers and all
 }
@@ -78,7 +72,7 @@ const (
 	muxBufSize    = 2048 // a TUN packet (its MTU is well under); larger ones get their own
 	muxMaxFlows   = 1 << 16
 	muxIdleTCP    = 10 * time.Minute
-	muxIdleOther  = 2 * time.Minute
+	muxIdleUDP    = 2 * time.Minute
 	muxClosingTCP = 30 * time.Second
 	muxSweepEvery = 10 * time.Second
 )
@@ -87,7 +81,7 @@ const (
 // write goes to it. For a device, app is relay.TunPacketIO, where the routers
 // see every packet and IPv6 is refused, once for all the clients.
 func newTunMux(app relay.PacketIO) *tunMux {
-	m := &tunMux{app: app, flows: make(map[muxFlow]*muxEntry)}
+	m := &tunMux{app: app, flows: make(map[flowKey]*muxEntry)}
 	m.pool.New = func() any { b := make([]byte, muxBufSize); return &b }
 	return m
 }
@@ -163,13 +157,14 @@ func (m *tunMux) put(bp *[]byte) {
 
 // portFor is the port a packet read from the device goes to; nil, none.
 func (m *tunMux) portFor(pkt []byte, now time.Time) *tunPort {
-	k, closing, ok := flowOf(pkt)
+	k, b, ok := flowIn(pkt)
+	closing := closes(k.UDP, b)
 	m.mu.Lock()
 	if now.Sub(m.lastSweep) > muxSweepEvery {
 		m.sweepLocked(now)
 	}
 	place := m.place
-	if !ok || (place != nil && k.proto == 17 && k.dst.Port() == 53) {
+	if !ok || (place != nil && k.UDP && k.Dst.Port() == 53) {
 		// ICMP and the like: no connection to keep. Nor, with a placer, a
 		// DNS question: the next from the same socket may go another way.
 		m.mu.Unlock()
@@ -231,15 +226,13 @@ func (m *tunMux) placed(place tunPlacer, pkt []byte) *tunPort {
 func (m *tunMux) sweepLocked(now time.Time) {
 	m.lastSweep = now
 	for k, e := range m.flows {
-		idle := now.Sub(e.last)
-		limit := muxIdleOther
-		if k.proto == 6 {
-			limit = muxIdleTCP
-			if e.closing {
-				limit = muxClosingTCP
-			}
+		limit := muxIdleTCP
+		if k.UDP {
+			limit = muxIdleUDP
+		} else if e.closing {
+			limit = muxClosingTCP
 		}
-		if idle > limit || e.port.retired.Load() {
+		if now.Sub(e.last) > limit || e.port.retired.Load() {
 			delete(m.flows, k)
 		}
 	}
@@ -251,30 +244,37 @@ func (m *tunMux) sweepLocked(now time.Time) {
 // the far end's device, sent every half minute -- do neither: counted, they
 // kept a client moved from alive for good.
 func (m *tunMux) inbound(p *tunPort, pkt []byte, now time.Time) {
-	k, closing, ok := flowOf(pkt)
+	k, b, ok := flowIn(pkt)
 	if !ok {
 		return
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	e := m.flows[muxFlow{proto: k.proto, src: k.dst, dst: k.src}]
+	e := m.flows[flowKey{UDP: k.UDP, Src: k.Dst, Dst: k.Src}]
 	if e == nil || e.port != p {
 		return
 	}
 	e.last = now
 	e.down += uint64(len(pkt))
-	e.closing = e.closing || closing
+	e.closing = e.closing || closes(k.UDP, b)
 	p.lastUse.Store(now.UnixNano())
 }
 
 // each gives f every connection carried as packets.
-func (m *tunMux) each(f func(muxFlow, muxEntry)) {
+func (m *tunMux) each(f func(flowKey, muxEntry)) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.sweepLocked(time.Now())
 	for k, e := range m.flows {
 		f(k, *e)
 	}
+}
+
+// forget has the connections that are place their next packets as if those were their first.
+func (m *tunMux) forget(are func(flowKey) bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	maps.DeleteFunc(m.flows, func(k flowKey, _ *muxEntry) bool { return are(k) })
 }
 
 // Flows counts the connections p carries.
@@ -326,9 +326,20 @@ func (p *tunPort) WakeRead() {
 // WritePacket hands a packet from the tunnel to the device.
 func (p *tunPort) WritePacket(pkt []byte) error {
 	p.m.inbound(p, pkt, time.Now())
-	p.m.wmu.Lock()
-	defer p.m.wmu.Unlock()
-	return p.m.app.WritePacket(pkt)
+	return p.m.write(pkt)
+}
+
+func (m *tunMux) write(pkt []byte) error {
+	m.wmu.Lock()
+	defer m.wmu.Unlock()
+	return m.app.WritePacket(pkt)
+}
+
+// refuse has pkt answered as by a machine that has nothing there.
+func (m *tunMux) refuse(pkt []byte) {
+	if no := refusal(pkt); no != nil {
+		_ = m.write(no)
+	}
 }
 
 // Close does not close the device, which the other ports share.
@@ -337,44 +348,7 @@ func (p *tunPort) Close() error { return nil }
 // LastUse is when something of p's connections last went either way.
 func (p *tunPort) LastUse() time.Time { return time.Unix(0, p.lastUse.Load()) }
 
-// flowOf reads a packet's connection: the protocol and both ends, for TCP and
-// UDP over IPv4 or IPv6 (no extension headers); closing says a TCP FIN or RST.
-func flowOf(pkt []byte) (k muxFlow, closing, ok bool) {
-	if len(pkt) < 1 {
-		return k, false, false
-	}
-	var off int
-	switch pkt[0] >> 4 {
-	case 4:
-		if len(pkt) < 20 {
-			return k, false, false
-		}
-		ihl := int(pkt[0]&0x0f) * 4
-		if ihl < 20 || binary.BigEndian.Uint16(pkt[6:8])&0x1fff != 0 {
-			return k, false, false // a later fragment has no ports
-		}
-		k.proto = pkt[9]
-		k.src = netip.AddrPortFrom(netip.AddrFrom4([4]byte(pkt[12:16])), 0)
-		k.dst = netip.AddrPortFrom(netip.AddrFrom4([4]byte(pkt[16:20])), 0)
-		off = ihl
-	case 6:
-		if len(pkt) < 40 {
-			return k, false, false
-		}
-		k.proto = pkt[6]
-		k.src = netip.AddrPortFrom(netip.AddrFrom16([16]byte(pkt[8:24])), 0)
-		k.dst = netip.AddrPortFrom(netip.AddrFrom16([16]byte(pkt[24:40])), 0)
-		off = 40
-	default:
-		return k, false, false
-	}
-	if (k.proto != 6 && k.proto != 17) || len(pkt) < off+4 {
-		return k, false, false
-	}
-	k.src = netip.AddrPortFrom(k.src.Addr(), binary.BigEndian.Uint16(pkt[off:]))
-	k.dst = netip.AddrPortFrom(k.dst.Addr(), binary.BigEndian.Uint16(pkt[off+2:]))
-	if k.proto == 6 && len(pkt) >= off+14 {
-		closing = pkt[off+13]&0x05 != 0 // FIN or RST
-	}
-	return k, closing, true
+// closes says whether a packet that has b behind its IP header is the eop of its connection: a FIN or RST.
+func closes(udp bool, b []byte) bool {
+	return !udp && len(b) >= 14 && b[13]&(tcpFIN|tcpRST) != 0
 }

@@ -1,0 +1,90 @@
+name: linux
+
+# The panel for a Linux desktop, which is built on Linux alone and for the machine's
+# own processor, and yamabiko as a service of systemd. It runs when what it tries
+# has changed, or when asked for.
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: the version the archives are named for, and that yamabiko in them says
+        required: false
+        default: ""
+  push:
+    branches: [master, main]
+    paths:
+      - "gui/linux/**"
+      - "gui/tray_linux/**"
+      - "tools/linux/**"
+      - ".github/workflows/linux.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  panel:
+    # In a container of an older system, so that the panel runs on those as well.
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    container: debian:12
+    timeout-minutes: 30
+    steps:
+      - name: what it is built with
+        run: |
+          apt-get update -qq
+          apt-get install -y -qq --no-install-recommends git curl ca-certificates unzip xz-utils file clang cmake ninja-build pkg-config libgtk-3-dev xvfb imagemagick dbus-x11 libgl1-mesa-dri procps binutils > /dev/null
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      # The Flutter the panel was written and tested with.
+      - name: Flutter
+        run: |
+          git clone -q --depth 1 --branch 3.50.3 https://github.com/flutter/flutter.git /opt/flutter
+          git config --global --add safe.directory "*"
+          echo /opt/flutter/bin >> "$GITHUB_PATH"
+          /opt/flutter/bin/flutter config --no-analytics > /dev/null
+      - name: the panel, with yamabiko beside it
+        env:
+          VERSION: ${{ inputs.version }}
+        run: sh tools/linux/panel.sh "$PWD/out" "${VERSION:-ci}"
+      - name: it starts, and draws its window
+        run: |
+          tar xzf out/*.tar.gz -C /tmp && cd /tmp/*-panel
+          ./yamabiko -version
+          objdump -T yamabiko_gui lib/*.so | grep -o 'GLIBC_[0-9.]*' | sort -uV | tail -1
+          Xvfb :9 -screen 0 1360x800x24 > /dev/null 2>&1 &
+          export DISPLAY=:9 LIBGL_ALWAYS_SOFTWARE=1
+          dbus-run-session ./yamabiko_gui > /tmp/panel.log 2>&1 &
+          sleep 15
+          cat /tmp/panel.log
+          pgrep -x yamabiko_gui
+          import -window root "$GITHUB_WORKSPACE/out/screen.png"
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
+        with:
+          name: yamabiko-${{ matrix.runner }}-panel
+          path: |
+            out/*.tar.gz
+            out/screen.png
+
+  service:
+    # Its user drives it without an administrator's rights, against an exit on the
+    # same machine.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: yamabiko as a service of systemd
+        run: |
+          mkdir -p "$RUNNER_TEMP/b"
+          CGO_ENABLED=0 go build -o "$RUNNER_TEMP/b/yamabiko" ./cmd/yamabiko
+          CGO_ENABLED=0 go build -o "$RUNNER_TEMP/b/trialexit" ./mobile/trial/tool/trialexit
+          sudo sh tools/linux/e2e-service.sh "$RUNNER_TEMP/b"

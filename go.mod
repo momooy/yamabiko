@@ -3,7 +3,8 @@ module github.com/AFK-in-RL/yamabiko
 go 1.27.5
 
 require (
-	github.com/AFK-in-RL/tsubasa v1.313.43
+	github.com/AFK-in-RL/tsubasa v1.313.90
+	github.com/yuin/gopher-lua v1.1.2
 	golang.org/x/net v0.65.0
 	golang.org/x/sys v0.51.0
 )
@@ -16,4 +17,4 @@ require (
 	golang.org/x/time v0.16.0 // indirect
 )
 
-replace github.com/AFK-in-RL/tsubasa => github.com/momooy/tsubasa v0.0.0-20261229040222-d2be0859a503
+replace github.com/AFK-in-RL/tsubasa => github.com/momooy/tsubasa v0.0.0-20261230074359-a983db7cdec0

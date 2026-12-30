@@ -78,7 +78,7 @@ func besideConfig(name, cfgPath string) string {
 // network until the panel says (meshHandlers).
 func newMeshNode(ctx context.Context, d *conf.Doc, cfgPath, dev string, adapter relay.Adapter, cfg relay.Config) *meshNode {
 	n := &meshNode{ctx: ctx, path: cfgPath, dev: dev, finds: d.Bool("mesh.find", true), member: member{dir: mesh.Dir(meshDir(d, cfgPath))}, adapter: adapter,
-		cfg: relay.Config{PSK: relay.NoClients(), Idle: 2 * time.Minute, ConnWindow: cfg.ConnWindow, StreamSendBuffer: cfg.StreamSendBuffer, Reorder: true, Control: cfg.Control}}
+		cfg: relay.Config{PSK: relay.NoClients(), Idle: 2 * time.Minute, ConnWindow: cfg.ConnWindow, StreamRoom: cfg.StreamRoom, Reorder: true, Control: cfg.Control}}
 	n.speaks(cfg)
 	if !n.dir.In() { // with a key alone in it: that is no network
 		n.dir = ""

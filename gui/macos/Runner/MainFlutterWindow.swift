@@ -22,6 +22,16 @@ class MainFlutterWindow: NSWindow {
 
     RegisterGeneratedPlugins(registry: flutterViewController)
 
+    // What is asked while the panel is not in front (lib/notice.dart): its icon
+    // in the Dock jumps until somebody looks.
+    let notice = FlutterMethodChannel(name: "yamabiko/notice", binaryMessenger: flutterViewController.engine.binaryMessenger)
+    var calls: Int?
+    notice.setMethodCallHandler { call, result in
+      if let before = calls { NSApp.cancelUserAttentionRequest(before) }
+      calls = call.method == "show" ? NSApp.requestUserAttention(.criticalRequest) : nil
+      result(calls != nil)
+    }
+
     super.awakeFromNib()
   }
 

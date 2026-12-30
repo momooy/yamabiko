@@ -11,6 +11,7 @@ import (
 	"github.com/AFK-in-RL/tsubasa/conf"
 	"github.com/AFK-in-RL/tsubasa/subscribe"
 	"github.com/AFK-in-RL/yamabiko/internal/countries"
+	"github.com/AFK-in-RL/yamabiko/internal/names"
 )
 
 // fieldDefaults is what the program takes for the keys a config may leave
@@ -23,7 +24,12 @@ type fieldDefaults struct {
 	NamesStale    string   `json:"names_serve_stale"`
 	RouteRefresh  string   `json:"route_refresh"`
 	// Countries is every code route.domestic takes, for a form's choice.
-	Countries []string `json:"countries"`
+	Countries    []string `json:"countries"`
+	RouteGeosite string   `json:"route_geosite"`
+	// Kinds are those of rules that there can be on this system (route_rules), and Ways where one may send what it
+	// is about without a lane or an exit.
+	Kinds []string `json:"kinds"`
+	Ways  []string `json:"ways"`
 }
 
 // cfgFields is the structured, GUI-friendly view of a yamabiko config. The
@@ -93,21 +99,17 @@ type cfgFields struct {
 	// RouteRefresh is route.refresh, how old the copy of a list at an address
 	// may grow; absent stays absent.
 	RouteRefresh string `json:"route_refresh,omitempty"`
+	// RouteGeosite is route.geosite, where the file is had from that geosite rules are of; "": where they
+	// are kept (names.Categories).
+	RouteGeosite string `json:"route_geosite,omitempty"`
 	Control      string `json:"control"`
 	Metrics      string `json:"metrics"`
 	Reorder      bool   `json:"reorder"`
 	ReorderHold  string `json:"reorder_hold"`  // as 40ms: how long a missing datagram is waited for
 	ReorderDepth int    `json:"reorder_depth"` // how many datagrams ahead of a missing one are held
 	Paths        int    `json:"paths"`
-	// Per-app routing (model B). AppsEnabled turns the per-flow router on;
-	// AppsSmartDNS is the overseas resolver smart-bucket DNS is steered to. The
-	// three buckets hold exe names: direct = bypass tunnel; smart = overseas DNS
-	// + tunnel; proxy = fully tunnelled. Persisted from the GUI's drag board.
-	AppsEnabled  bool     `json:"apps_enabled"`
-	AppsSmartDNS string   `json:"apps_smart_dns"`
-	AppsDirect   []string `json:"apps_direct"`
-	AppsSmart    []string `json:"apps_smart"`
-	AppsProxy    []string `json:"apps_proxy"`
+	RenewFlows   *bool  `json:"renew_flows,omitempty"`    // whether a path goes on by another flow when its own is cut
+	AppsSmartDNS string `json:"apps_smart_dns,omitempty"` // the resolver a proxy asks; absent stays absent
 	// The names desk ([names]). Absent fields leave the key out of the file,
 	// so that its default holds; a client that does not know them does not
 	// turn the desk off by leaving them out.
@@ -128,7 +130,7 @@ type cfgFields struct {
 	SocksNoKey []string          `json:"socks_no_key,omitempty"`
 	SocksKeys  map[string]string `json:"socks_keys,omitempty"`
 	// [lanes]: lane -> the node it is set to.
-	Lanes map[string]string `json:"lanes,omitempty"`
+	Lanes map[string]laneExits `json:"lanes,omitempty"`
 	// [gateway]: absent stays absent.
 	GatewayEnabled *bool    `json:"gateway_enabled,omitempty"`
 	GatewayLAN     []string `json:"gateway_lan,omitempty"`
@@ -173,6 +175,9 @@ func fieldsFromDoc(d *conf.Doc) cfgFields {
 			NamesStale:    defaultServeStale.String(),
 			RouteRefresh:  listsEvery.String(),
 			Countries:     countries.Codes(),
+			RouteGeosite:  names.Categories,
+			Kinds:         ruleKinds(),
+			Ways:          ways,
 		},
 		Active:         d.Str("active", ""),
 		TunAddr:        d.Str("tun-addr", ""),
@@ -206,10 +211,11 @@ func fieldsFromDoc(d *conf.Doc) cfgFields {
 		LookName:       strings.TrimSpace(d.Str("look-name", "")),
 		Domestic:       home,
 		Direct:         d.Strs("route.direct"),
-		RouteRules:     d.Strs("route.rules"),
+		RouteRules:     ruleLines(d),
 		RouteIPv6:      d.Str("route.ipv6", routeIPv6Block),
 		RouteSplit:     d.Str("route.split", ""),
 		RouteRefresh:   d.Str("route.refresh", ""),
+		RouteGeosite:   d.Str("route.geosite", ""),
 		DNS:            dnsField(d),
 		Control:        d.Str("control", ""),
 		Metrics:        d.Str("metrics", ""),
@@ -217,11 +223,8 @@ func fieldsFromDoc(d *conf.Doc) cfgFields {
 		ReorderHold:    d.Str("reorder-hold", ""),
 		ReorderDepth:   d.Int("reorder-depth", 0),
 		Paths:          d.Int("paths", 1),
-		AppsEnabled:    d.Bool("apps.enabled", false),
-		AppsSmartDNS:   d.Str("apps.smart-dns", "1.1.1.1"),
-		AppsDirect:     d.Strs("apps.direct"),
-		AppsSmart:      d.Strs("apps.smart"),
-		AppsProxy:      d.Strs("apps.proxy"),
+		RenewFlows:     boolField(d, "renew-flows"),
+		AppsSmartDNS:   proxyDNSField(d),
 		NamesEnabled:   boolField(d, "names.enabled"),
 		NamesAuto:      boolField(d, "names.auto"),
 		NamesRemember:  boolField(d, "names.remember"),
@@ -303,9 +306,18 @@ func nodeLinks(specs []subscribe.Node, existing, added []string) []string {
 
 // lanesField is [lanes] for the form; a table that cannot be read is left
 // out, and the validation of what the form sends back says why.
-func lanesField(d *conf.Doc) map[string]string {
+func lanesField(d *conf.Doc) map[string]laneExits {
 	lanes, _ := lanesFromDoc(d)
 	return lanes
+}
+
+// proxyDNSField is the resolver a proxy asks, where it is another than it asks anyway: up to
+// 313.43 the form wrote that one out.
+func proxyDNSField(d *conf.Doc) string {
+	if v := strings.TrimSpace(d.Str("apps.smart-dns", "")); v != defaultProxyDNS {
+		return v
+	}
+	return ""
 }
 
 // boolField is a boolean key that is in the file, or nil when it is not.
@@ -424,6 +436,9 @@ func composeTOML(f cfgFields, password string) string {
 	if f.Paths > 1 {
 		fmt.Fprintf(&b, "paths     = %d\n", f.Paths)
 	}
+	if f.RenewFlows != nil {
+		fmt.Fprintf(&b, "renew-flows = %v\n", *f.RenewFlows)
+	}
 	if f.Keepalive != "" {
 		fmt.Fprintf(&b, "keepalive = %s\n", q(f.Keepalive))
 	}
@@ -471,15 +486,15 @@ func composeTOML(f cfgFields, password string) string {
 	if v := strings.TrimSpace(f.RouteRefresh); v != "" {
 		fmt.Fprintf(&b, "refresh = %s\n", q(v))
 	}
+	if v := strings.TrimSpace(f.RouteGeosite); v != "" {
+		fmt.Fprintf(&b, "geosite = %s\n", q(v))
+	}
 	if v := strings.TrimSpace(f.RouteSplit); v != "" {
 		fmt.Fprintf(&b, "split = %s\n", q(v))
 	}
-	smartDNS := f.AppsSmartDNS
-	if smartDNS == "" {
-		smartDNS = "1.1.1.1"
+	if v := strings.TrimSpace(f.AppsSmartDNS); v != "" {
+		fmt.Fprintf(&b, "\n[apps]\nsmart-dns = %s\n", q(v))
 	}
-	fmt.Fprintf(&b, "\n[apps]\nenabled = %v\nsmart-dns = %s\ndirect = %s\nsmart = %s\nproxy = %s\n",
-		f.AppsEnabled, q(smartDNS), arr(f.AppsDirect), arr(f.AppsSmart), arr(f.AppsProxy))
 	if f.NamesEnabled != nil || f.NamesAuto != nil || f.NamesRemember != nil || f.NamesAtOnce != nil || f.NamesDomestic != nil || f.NamesProbe != nil || strings.TrimSpace(f.NamesSubnet) != "" || strings.TrimSpace(f.NamesStale) != "" {
 		b.WriteString("\n[names]\n")
 		if f.NamesEnabled != nil {
@@ -549,7 +564,11 @@ func composeTOML(f cfgFields, password string) string {
 	if len(f.Lanes) > 0 {
 		b.WriteString("\n[lanes]\n")
 		for _, n := range laneNames(f.Lanes) {
-			fmt.Fprintf(&b, "%s = %s\n", n, q(strings.TrimSpace(f.Lanes[n])))
+			if on := f.Lanes[n]; len(on) == 1 {
+				fmt.Fprintf(&b, "%s = %s\n", conf.Key(n), q(strings.TrimSpace(on[0])))
+			} else {
+				fmt.Fprintf(&b, "%s = %s\n", conf.Key(n), arr(on))
+			}
 		}
 	}
 	if len(f.SocksKeys) > 0 {

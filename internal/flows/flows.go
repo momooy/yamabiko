@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 
-// Package flows keeps a book of connections: each one yamabiko ends here and
-// opens again elsewhere, by which way it went, and how much has gone each way.
+// Package flows keeps a book of connections, their scoreboard: each one yamabiko
+// ends here and opens again elsewhere, by which way it went, and how much has
+// gone each way.
 package flows
 
 import (
@@ -44,28 +45,32 @@ type Flow struct {
 	UDP      bool
 	Src, Dst netip.AddrPort // the application's end, and where it asked to go
 	Host     string         // the name it asked for, where it gave one
+	Way      Way
+	Refused  bool // it was let go nowhere (Refuse)
 	Began    time.Time
 
 	book     *Book
 	up, down atomic.Uint64
-	last     atomic.Int64 // when bytes last went either way, unix nanoseconds
-	note     atomic.Value // what the book's owner keeps of it
-	way      atomic.Pointer[Way]
+	last     atomic.Int64         // when bytes last went either way, unix nanoseconds
+	note     atomic.Value         // what the book's owner keeps of it
 	far      atomic.Pointer[conn] // its far side, once there is one
 	problem  string
 	ended    time.Time
 }
 
 // Way is where a connection went: the exit that opened it, and the lane that
-// said so. Neither: outside the tunnel.
-type Way struct{ Exit, Lane string }
+// said so. Neither: outside the tunnel. By is the rule by which it did, if one had it, and Line where in that, of a script.
+type Way struct {
+	Exit, Lane, By string
+	Line           int
+}
 
-// Open enters a connection.
-func (b *Book) Open(udp bool, src, dst netip.AddrPort, host string) *Flow {
+// Open enters a connection, which goes by way.
+func (b *Book) Open(udp bool, src, dst netip.AddrPort, host string, way Way) *Flow {
 	if b == nil {
 		return nil
 	}
-	f := &Flow{UDP: udp, Src: src, Dst: dst, Host: host, Began: time.Now(), book: b}
+	f := &Flow{UDP: udp, Src: src, Dst: dst, Host: host, Way: way, Began: time.Now(), book: b}
 	f.last.Store(f.Began.UnixNano())
 	b.mu.Lock()
 	if b.open == nil {
@@ -78,6 +83,27 @@ func (b *Book) Open(udp bool, src, dst netip.AddrPort, host string) *Flow {
 	if b.Opened != nil && (watched || time.Since(time.Unix(0, b.looked.Load())) < lookedFor) {
 		go b.Opened(f)
 	}
+	return f
+}
+
+// Refuse enters a connection that is let go nowhere, and why: once, whatever is sent on it.
+func (b *Book) Refuse(udp bool, src, dst netip.AddrPort, host string, way Way, why error) *Flow {
+	if b == nil {
+		return nil
+	}
+	now := time.Now()
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.forget(now)
+	for _, f := range b.failed {
+		if f.UDP == udp && f.Src == src && f.Dst == dst {
+			return f
+		}
+	}
+	f := &Flow{UDP: udp, Src: src, Dst: dst, Host: host, Way: way, Refused: true, Began: now, book: b, problem: why.Error(), ended: now}
+	f.last.Store(now.UnixNano())
+	b.failed = append(b.failed, f)
+	b.News.Tell()
 	return f
 }
 
@@ -122,21 +148,6 @@ func (b *Book) forget(now time.Time) {
 		n++
 	}
 	b.failed = append(b.failed[:0], b.failed[n:]...)
-}
-
-// GoesBy says which way the connection goes.
-func (f *Flow) GoesBy(w Way) {
-	if f != nil {
-		f.way.Store(&w)
-	}
-}
-
-// Way is what GoesBy said, or the zero Way.
-func (f *Flow) Way() Way {
-	if w := f.way.Load(); w != nil {
-		return *w
-	}
-	return Way{}
 }
 
 // Note and Noted keep something with the connection for the book's owner.

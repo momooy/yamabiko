@@ -22,12 +22,12 @@ func main() {
 	if len(os.Args) > 1 {
 		filter = strings.ToLower(os.Args[1])
 	}
-	m := procmatch.New()
-	if err := m.Refresh(); err != nil {
-		fmt.Fprintln(os.Stderr, "procdump: refresh:", err)
+	t, err := procmatch.New().Read()
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "procdump:", err)
 		os.Exit(1)
 	}
-	flows := m.All()
+	flows := t.All()
 	sort.Slice(flows, func(i, j int) bool {
 		if flows[i].Process.Name != flows[j].Process.Name {
 			return flows[i].Process.Name < flows[j].Process.Name

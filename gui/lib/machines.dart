@@ -108,6 +108,8 @@ class Machine {
   final bool guest;
   final List<Grant> only;
   final Map<String, Way> ways; // to those it has a session with, by their ids
+  final String
+      lost; // why this machine does not have it, as [lostWord] takes it
   const Machine(this.id, this.name,
       {this.inside = '',
       this.can = const {},
@@ -118,7 +120,8 @@ class Machine {
       this.by = '',
       this.guest = false,
       this.only = const [],
-      this.ways = const {}});
+      this.ways = const {},
+      this.lost = ''});
 
   static List<String> _list(Object? of) =>
       [for (final v in (of as List?) ?? const []) '$v'];
@@ -143,11 +146,25 @@ class Machine {
                 l['via'] == true,
                 '${l['by'] ?? ''}')
         },
+        lost: '${j['lost'] ?? ''}',
       );
 
   bool get relay => can.contains('relay');
   bool get exit => can.contains('exit');
 }
+
+/// Why a machine that is looked for is not had, as far as this one can tell:
+/// null while it cannot.
+String? lostWord(String why) => switch (why) {
+      'network' => tr('No answer from the internet. The connection here may be '
+          'down, or not let UDP through.'),
+      'other' => tr('The other machine does not answer. Check that it is on '
+          'and yamabiko runs there.'),
+      'routers' => tr('The routers in between do not allow a direct '
+          'connection. Turn on IPv6 at both ends, or add a server to the '
+          'network.'),
+      _ => null,
+    };
 
 /// A machine of somebody else's network, of which this one has a key to some.
 class SharedMachine {
@@ -163,16 +180,20 @@ class SharedMachine {
 /// been reached, 'in', 'out' once it was taken back, 'late' where the line was
 /// good no longer, and 'off' with an [error].
 class Share {
-  final String id, state, error;
+  final String id, state, error, lost;
   final List<SharedMachine> machines;
-  const Share(this.id, this.state, this.error, this.machines);
+  const Share(this.id, this.state, this.error, this.machines, [this.lost = '']);
 
-  factory Share.fromJson(Map<String, dynamic> j) =>
-      Share('${j['id'] ?? ''}', '${j['state'] ?? ''}', '${j['error'] ?? ''}', [
+  factory Share.fromJson(Map<String, dynamic> j) => Share(
+      '${j['id'] ?? ''}',
+      '${j['state'] ?? ''}',
+      '${j['error'] ?? ''}',
+      [
         for (final m in (j['machines'] as List?) ?? const [])
           SharedMachine('${(m as Map)['name'] ?? ''}', Machine._list(m['only']),
               (m['rtt_ms'] as num?)?.toDouble() ?? 0)
-      ]);
+      ],
+      '${j['lost'] ?? ''}');
 }
 
 /// A way from one machine out at another: the machines on it after the first,
@@ -195,8 +216,9 @@ class Invitation {
   final DateTime? until;
   final bool guest;
   final List<Grant> only;
+  final String lost; // as a machine's, of who comes by it
   const Invitation(this.id, this.can, this.until,
-      [this.guest = false, this.only = const []]);
+      [this.guest = false, this.only = const [], this.lost = '']);
 }
 
 /// The network as a machine of it has it (GET /mesh).
@@ -259,7 +281,8 @@ class Machines {
                 '${i['can'] ?? ''}'.split(',').toSet(),
                 DateTime.tryParse('${i['until']}'),
                 i['guest'] == true,
-                _grants(i['only']))
+                _grants(i['only']),
+                '${i['lost'] ?? ''}')
         ],
         [
           for (final s in (j['shared'] as List?) ?? const [])
@@ -269,6 +292,10 @@ class Machines {
   }
 
   Machine? get here => all.where((m) => m.id == self).firstOrNull;
+
+  /// Why none of the others is had, for a machine that has yet to come in.
+  String get lost =>
+      all.map((m) => m.lost).firstWhere((l) => l.isNotEmpty, orElse: () => '');
 
   /// Whether this machine may bring others in, and may change [m].
   bool get admits => here?.can.contains('admit') ?? false;

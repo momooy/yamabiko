@@ -25,9 +25,7 @@ palette button offers five more lines and night service.
 The board lists the configuration's lanes under the station sign: for each,
 the node it is set to, whether it is in service, closed because that node has
 not answered, or still at its last node while the new one is awaited, the loss
-its node's session sees, and a choice of the node to set it to. The Names page
-offers the lanes beside direct, proxy and block in a rule's choice and says
-which lane a name took.
+its node's session sees, and a choice of the node to set it to.
 
 The **Settings** page is the configuration as a form, in seven sections:
 servers, routing, names, adapter or proxy, wire, loss repair, upkeep. Every
@@ -43,18 +41,33 @@ is written. **Raw TOML** on the same page is the file itself.
 
 ![The settings page](docs/settings.png)
 
+**Routing** begins with the rules, which are one table, read from the top. A line
+is dragged to its place by its number, sent another way in its row, and opened at a
+tap to be changed, turned off or removed. Of a new one yamabiko is asked at once
+whether it can have it, and where not the reason is under what was typed. The first
+line, with a house, is the home country's, whose networks go direct before all rules
+unless it is dragged below one. Above the table a connection is tried -- a site, a
+program, a port, and where a script decides a time and a day -- by the lines as they
+stand there, saved or not: where it would go is said, and the line that has it is
+marked, with the line of the script and what that has printed. Below it are the lanes,
+each with the servers that it may go by. Where a script of the rules was edited and
+cannot be gone by, a strip says what is wrong with it.
+
+![The rules](docs/rules.png)
+
 The pictures here are of made-up data.
 
 ## Prerequisites
 
 - Flutter SDK 3.47 or later; the panel is written and tested with 3.50.3,
   and takes Material from its own package, `material_ui`. Desktop toolchain:
-  on Windows, Visual Studio with the "Desktop development with C++" workload.
+  on Windows, Visual Studio with the "Desktop development with C++" workload; on
+  Linux, clang, cmake, ninja, pkg-config and the headers of GTK 3.
 - `flutter doctor` should be green for your target (windows/macos/linux).
 
 ## Build & run
 
-The Windows and macOS runners are checked in. Build or run one directly:
+The Windows, macOS and Linux runners are checked in. Build or run one directly:
 
 ```sh
 cd gui
@@ -103,7 +116,7 @@ The panel and yamabiko are two programs: yamabiko owns the adapter and the
 routes and needs administrator rights for them; the panel only talks to it.
 Installed side by side they act as one. Put `yamabiko` (`yamabiko.exe`, with
 `wintun.dll`, on Windows) in the folder the panel's executable is in. With no
-configuration there, the panel asks for a server's link, or the address of a
+configuration there (on Linux: in `~/.config/yamabiko`), the panel asks for a server's link, or the address of a
 subscription, and the country whose networks stay off the tunnel, and has
 yamabiko write one (`yamabiko -init`, which reads the link on its standard
 input).
@@ -119,16 +132,18 @@ when it creates an adapter. Until then the servers and the settings can be
 viewed and not changed: the yamabiko beside the panel reads them for it
 (`yamabiko -fields`).
 
-On Windows and on a Mac it can start with the system: **Start with Windows** or
-**Start with macOS**, beside the start button and in the menu of the pill at the
+It can start with the system: **Start with Windows** (**macOS**, **Linux**),
+beside the start button and in the menu of the pill at the
 top right, makes yamabiko a service, which asks for an administrator's rights
-once and not again. (On a Mac it is one from the first start in any case; see
-below.) It has a configuration of its own from then, in
-`C:\ProgramData\yamabiko` or `/Library/Application Support/yamabiko`, which the
+once and not again. (On a Mac, and on a Linux that systemd runs, it is one from
+the first start in any case; see below.) It has a configuration of its own from then, in
+`C:\ProgramData\yamabiko`, `/Library/Application Support/yamabiko` or
+`/var/lib/yamabiko`, which the
 panel changes as before. A newer yamabiko beside the panel is offered to it,
 and the same menu takes it out of the services again. What goes where is in
-[deploy/yamabiko-windows.md](../deploy/yamabiko-windows.md) and
-[deploy/yamabiko-macos.md](../deploy/yamabiko-macos.md).
+[deploy/yamabiko-windows.md](../deploy/yamabiko-windows.md),
+[deploy/yamabiko-macos.md](../deploy/yamabiko-macos.md) and
+[deploy/yamabiko-linux.md](../deploy/yamabiko-linux.md).
 
 Closing the panel leaves the tunnel up. To stop yamabiko, or to start it
 again, open the menu on the **In service** pill at the top right; yamabiko
@@ -167,24 +182,35 @@ last two minutes of the application's traffic through the tunnel.
 
 ![The log page](docs/log.png)
 
-The **Names** page shows which way each name has been going and why (a rule,
-or a probe), and beside that list, the rules about names. One field finds in
-both, and with Enter says which way a name would go before anything asks for
-it. A name that goes the wrong way is sent another from its row: the choice
-there writes the rule for its site. Rules take effect when they are saved,
-without a restart.
+The **Names** page shows which way each name has been going and why: a rule,
+or a probe. One that goes the wrong way is sent another from its row: the choice
+there writes the rule for its site, which is in effect at once. **Rules** leads to
+all of them.
 
 ![The names page](docs/names.png)
 
 The **Connections** page has what each program is connected to just now, the
 busiest first: how many connections, the servers they go by or that they go
-direct, and how fast. A program opens to its sites, and a site is sent
-another way from its row: the choice writes the rule for it, and closes what
-was open to it, so that the next connection goes there. What could not be
-reached is marked. What goes direct by the system's own routes does not pass
-through yamabiko, so it is listed without its speed.
+direct, and how fast. A program opens to its sites. Either is sent another way
+from its row, by a lane or a server too: the choice writes the rule for it, and
+closes what was open, so that the next connection goes there. Under a site is
+the rule that it goes by. What could not be reached is marked, and what a rule
+has go nowhere is there for a minute, under **Blocked**. What goes direct
+by the system's own routes does not pass through yamabiko, so it is listed
+without its speed.
 
 ![The connections page](docs/connections.png)
+
+Where a rule asks first, what waits for an answer is above whatever page is
+shown: which program, where to, and how many of its connections wait. **Allow**
+and **Block** hold from then on, and the cross puts a question off. While the
+window is not in front, or is in the tray, Windows and the desktops of Linux show the oldest as a
+notification with both answers on it (for which the panel writes its name and
+picture under `HKCU\Software\Classes\AppUserModelId` on Windows), and the tray's icon has a
+dot. What was said is on the Connections page, under **Asked**, to be changed or
+taken back.
+
+![What is asked, and what was said](docs/asks.png)
 
 The **Devices** page is for a yamabiko that serves other machines on the
 network as their proxy (`socks-listen`). It makes a key for each device,
@@ -234,6 +260,34 @@ sh tools/macos/panel.sh OUT VERSION   # OUT/Yamabiko.app, OUT/yamabiko-VERSION-m
 It is built on GitHub's Macs, where its tests run, and where its window, the service
 and an update have been tried.
 
+## On Linux
+
+Unpack the archive that ends in `-panel` where it is to stay, in your home folder say,
+and open `yamabiko_gui`. It puts itself among your applications
+(`~/.local/share/applications/io.github.afk-in-rl.yamabiko.desktop`), and is out of them
+once the folder is gone. It needs GTK 3 and glibc 2.34 or later, as Ubuntu 22.04,
+Debian 12 and RHEL 9 have.
+
+The first **Start service** makes yamabiko a service of systemd, and the desktop asks for
+an administrator's password (by `pkexec`, and so by the polkit agent that the desktop has):
+then, and when the panel brings a newer yamabiko to it, but not at any other start. The
+service has its configuration and its log in `/var/lib/yamabiko`. Where no systemd runs,
+`pkexec` asks at every start. To begin with a configuration of your own in place of a link,
+put it at `~/.config/yamabiko/yamabiko.toml` before the first start.
+
+Closed, the panel goes on in the tray. A desktop may have none, as GNOME without the
+extension AppIndicator: the panel ends there, unless a rule asks first, and in either case
+its icon among the applications has it back. The tunnel stays up.
+
+To build it, on a Linux of the same processor:
+
+```sh
+sh tools/linux/panel.sh OUT VERSION   # OUT/yamabiko-VERSION-linux-ARCH-panel.tar.gz
+```
+
+The icon in the tray is the panel's own work (`tray_linux/`), in place of the plugin's, which
+needs libraries that many systems do not have.
+
 ## Verification
 
 Build the panel for a release from clean (`flutter clean`, then `flutter
@@ -249,5 +303,6 @@ yamabiko by hand: no test gets past the prompt for an administrator's rights. Th
 API contract is defined by `internal/yamabiko/control.go`.
 
 The Windows runner is built and used. The macOS one is built and tried on
-GitHub's Macs (see "On a Mac"). There is no Linux runner; its packaging and tray
-need their own validation.
+GitHub's Macs (see "On a Mac"). The Linux one has been gone through on GNOME 48
+(Debian 13), on X11 and on Wayland, with a played pointer, and its window, its tray and
+its notifications on KDE Plasma 6.3 too.

@@ -18,9 +18,9 @@ KillSignal=SIGTERM
 TimeoutStopSec=20s
 LimitNOFILE=1048576
 
-# The adapter, its routes and the resolvers; and, for [apps], which program a
+# The adapter, its routes and the resolvers; and, for rules about programs, which a
 # connection is of: CAP_SYS_PTRACE and CAP_DAC_READ_SEARCH read the open files of
-# other users' processes. Without [apps] those two may go. CAP_CHOWN gives the socket file
+# other users' processes. Without such rules those two may go. CAP_CHOWN gives the socket file
 # (control) to who may write the configuration, where that is not root alone.
 AmbientCapabilities=CAP_NET_ADMIN CAP_NET_RAW CAP_SYS_PTRACE CAP_DAC_READ_SEARCH
 CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW CAP_SYS_PTRACE CAP_DAC_READ_SEARCH CAP_CHOWN

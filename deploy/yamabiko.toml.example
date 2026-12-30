@@ -26,7 +26,9 @@ transport = "udp"           # udp | faketcp | faketcp-auto
                             # faketcp-auto: UDP, and fake-TCP where it delivers more
                             # fake-TCP needs root on Linux, or an administrator and WinDivert on Windows
 # look      = "quic"        # in the obfuscation's place (set [obfs] enabled = false): open as a
-# look-name = "www.example.org"  # browser's HTTP/3 handshake to this site; nothing is set at the server
+# look-name = "www.example.org"  # browser's HTTP/3 handshake to this site; nothing is set at the server.
+                            # Several, with commas: one that the network lets through is used. None: chosen
+# renew-flows = false       # with a look: make the session anew when the network cuts a connection, and do not go on by another
 
 # paths = 4                 # sockets to the server, each a path with its own source port: TCP as
                             # streams goes by all that add something, the rest by those that lose least

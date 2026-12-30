@@ -10,6 +10,8 @@ import 'dart:io';
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
+import 'rules.dart';
+
 /// The state of a page whose changes wait for a save.
 mixin Editing<T extends StatefulWidget> on State<T> {
   /// Something was changed on the page and is not saved.
@@ -37,7 +39,11 @@ Map<String, dynamic> withChanges(Map<String, dynamic> now,
   final out = {...now};
   for (final k in {...read.keys, ...edited.keys}) {
     if (jsonEncode(read[k]) == jsonEncode(edited[k])) continue;
-    if (edited.containsKey(k)) {
+    if (k == 'route_rules') {
+      // which other pages change too, line by line
+      out[k] =
+          linesWith(linesOf(now), read: linesOf(read), edited: linesOf(edited));
+    } else if (edited.containsKey(k)) {
       out[k] = edited[k];
     } else {
       out.remove(k);
@@ -99,3 +105,11 @@ class Keys extends StatelessWidget {
     );
   }
 }
+
+/// Whether yamabiko is a proxy by the configuration [f], and has no adapter:
+/// what its mode says; without it, where an address is set for one.
+bool proxyMode(Map<String, dynamic> f) => switch (f['mode']) {
+      'proxy' => true,
+      'adapter' => false,
+      _ => '${f['socks_listen'] ?? ''}'.trim().isNotEmpty,
+    };

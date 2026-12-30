@@ -114,43 +114,86 @@ func clampMSS(pkt []byte, within int) {
 // (RFC 4443), as from where pkt was going. nil where pkt may be cut on the way,
 // or no error may be sent for it.
 func tooBig(pkt []byte, within int) []byte {
+	if len(pkt) >= 28 && pkt[0]>>4 == 4 && pkt[6]&0x40 == 0 {
+		return nil
+	}
+	return about(pkt, [2]byte{3, 4}, [2]byte{2, 0}, uint32(within))
+}
+
+// refusal is what a machine answers that has nothing at the port pkt is for: a reset, or the ICMP error
+// that says so. nil: one that is not answered.
+func refusal(pkt []byte) []byte {
+	k, t, ok := flowIn(pkt)
+	if !ok || k.UDP {
+		return about(pkt, [2]byte{3, 3}, [2]byte{1, 4}, 0)
+	}
+	if len(t) < 20 || t[13]&tcpRST != 0 {
+		return nil
+	}
+	b := append(append(make([]byte, 0, 20), t[2:4]...), t[:2]...)
+	if t[13]&tcpACK != 0 {
+		b = append(append(b, t[8:12]...), 0, 0, 0, 0, 5<<4, tcpRST)
+	} else {
+		n := len(t) - int(t[12]>>4)*4
+		if t[13]&(tcpSYN|tcpFIN) != 0 {
+			n++
+		}
+		b = binary.BigEndian.AppendUint32(append(b, 0, 0, 0, 0), binary.BigEndian.Uint32(t[4:])+uint32(n))
+		b = append(b, 5<<4, tcpRST|tcpACK)
+	}
+	return back(pkt, protoTCP, append(b, 0, 0, 0, 0, 0, 0), nil, 16)
+}
+
+// about is an ICMP error about pkt, as from where that was going: of a kind and a code, for IPv4 and for
+// IPv6, and with a number. nil where none may be sent for pkt.
+func about(pkt []byte, four, six [2]byte, number uint32) []byte {
+	is, proto, quote := four, byte(protoICMP), 0
 	switch {
 	case len(pkt) >= 28 && pkt[0]>>4 == 4:
 		ihl := int(pkt[0]&0x0f) * 4
-		frag := binary.BigEndian.Uint16(pkt[6:])
-		if frag&0x4000 == 0 || frag&0x1fff != 0 || pkt[16]>>4 == 0xe || ihl < 20 || len(pkt) < ihl+8 {
+		quote = ihl + 8
+		if binary.BigEndian.Uint16(pkt[6:])&0x1fff != 0 || pkt[16]>>4 == 0xe || ihl < 20 || len(pkt) < quote {
 			return nil
 		}
-		if pkt[9] == 1 && pkt[ihl] != 8 { // an ICMP message other than an echo request
+		if pkt[9] == protoICMP && pkt[ihl] != 8 { // an ICMP message other than an echo request
 			return nil
 		}
-		out := make([]byte, 28+ihl+8)
-		out[0], out[8], out[9] = 0x45, 64, 1
-		binary.BigEndian.PutUint16(out[2:], uint16(len(out)))
-		copy(out[12:16], pkt[16:20])
-		copy(out[16:20], pkt[12:16])
-		checksum.Header(out)
-		out[20], out[21] = 3, 4
-		binary.BigEndian.PutUint16(out[26:], uint16(within))
-		copy(out[28:], pkt[:ihl+8])
-		binary.BigEndian.PutUint16(out[22:], checksum.Of(0, out[20:]))
-		return out
 	case len(pkt) >= 48 && pkt[0]>>4 == 6:
-		if pkt[24] == 0xff || pkt[6] == 58 && pkt[40] < 128 {
+		is, proto, quote = six, protoICMPv6, min(len(pkt), 1280-48)
+		if pkt[24] == 0xff || pkt[6] == protoICMPv6 && pkt[40] < 128 {
 			return nil // to a group, or an error itself
 		}
-		quote := pkt[:min(len(pkt), 1280-48)]
-		out := make([]byte, 48+len(quote))
-		out[0], out[6], out[7] = 0x60, 58, 64
-		binary.BigEndian.PutUint16(out[4:], uint16(8+len(quote)))
-		copy(out[8:24], pkt[24:40])
-		copy(out[24:40], pkt[8:24])
-		out[40] = 2
-		binary.BigEndian.PutUint32(out[44:], uint32(within))
-		copy(out[48:], quote)
-		// Over the addresses, the length and the next header too.
-		binary.BigEndian.PutUint16(out[42:], checksum.Of(uint32(8+len(quote))+58, out[8:]))
-		return out
+	default:
+		return nil
 	}
-	return nil
+	b := []byte{is[0], is[1], 0, 0, 0, 0, 0, 0}
+	binary.BigEndian.PutUint32(b[4:], number)
+	return back(pkt, proto, b, pkt[:quote], 2)
+}
+
+// back is a packet to whoever sent pkt, as from where that was going: b, and what that quotes. The checksum, at
+// sum in b, is over the addresses too, the length and the protocol, but for IPv4's ICMP.
+func back(pkt []byte, proto byte, b, quote []byte, sum int) []byte {
+	from, to, at := 12, 16, 20 // where the header has its two addresses, and ends
+	if pkt[0]>>4 == 6 {
+		from, to, at = 8, 24, 40
+	}
+	n := len(b) + len(quote)
+	out := append(append(make([]byte, at, at+n), b...), quote...)
+	copy(out[from:], pkt[to:at])
+	copy(out[to:], pkt[from:to])
+	if at == 40 {
+		out[0], out[6], out[7] = 0x60, proto, 64
+		binary.BigEndian.PutUint16(out[4:], uint16(n))
+	} else {
+		out[0], out[8], out[9] = 0x45, 64, proto
+		binary.BigEndian.PutUint16(out[2:], uint16(len(out)))
+		checksum.Header(out)
+	}
+	beside := uint32(n) + uint32(proto)
+	if proto == protoICMP {
+		from, beside = at, 0
+	}
+	binary.BigEndian.PutUint16(out[at+sum:], checksum.Of(beside, out[from:]))
+	return out
 }

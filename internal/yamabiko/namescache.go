@@ -14,7 +14,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"maps"
 	"os"
 	"path/filepath"
 	"sort"
@@ -203,9 +202,7 @@ func (c *namesCache) where() string {
 
 // startExits is exitsOf as a run of d begins.
 func startExits(d *conf.Doc, exits []string) string {
-	lanes, _ := lanesFromDoc(d)
-	at := map[string]string{}
-	maps.Copy(at, lanes)
+	at, _ := lanesFromDoc(d) // validated
 	if nodes, err := nodesFromDoc(d); err == nil && len(nodes) > 0 {
 		n, _ := pickNode(nodes, configActive(d))
 		exits = []string{n.Name}
@@ -214,16 +211,16 @@ func startExits(d *conf.Doc, exits []string) string {
 		exits = []string{start}
 	}
 	if len(exits) > 0 {
-		at[defaultLane] = exits[0]
+		at[defaultLane] = exits[:1]
 	}
 	return exitsOf(at)
 }
 
-// exitsOf says which exit each lane is set to, the default one's under "".
-func exitsOf(lanes map[string]string) string {
+// exitsOf says which exits each lane is set to, the default one's under "".
+func exitsOf(lanes map[string]laneExits) string {
 	var out []string
-	for lane, exit := range lanes {
-		out = append(out, lane+"="+exit)
+	for lane, exits := range lanes {
+		out = append(out, lane+"="+strings.Join(exits, "|"))
 	}
 	sort.Strings(out)
 	return strings.Join(out, "\n")

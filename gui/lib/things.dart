@@ -103,9 +103,21 @@ class Thing {
       return ('mstsc.exe', ['/v:$place']);
     }
     if (speaks == 'vnc' && Platform.isMacOS) return ('open', ['vnc://$place']);
+    if ((speaks == 'rdp' || speaks == 'vnc') && Platform.isLinux) {
+      return ('xdg-open', ['$speaks://$place']);
+    }
     return null;
   }
 }
+
+/// Whether a Linux desktop has a program for addresses of a kind.
+Future<bool> _opens(String kind) async => '${(await Process.run('xdg-mime', [
+          'query',
+          'default',
+          'x-scheme-handler/$kind'
+        ])).stdout}'
+        .trim()
+        .isNotEmpty;
 
 /// Starts a program that is none of the panel's own; a test looks on.
 Future<void> Function(String exe, List<String> args) startProgram =
@@ -151,6 +163,7 @@ class ThingsRow extends StatelessWidget {
     final with_ = t.opener(_host);
     if (with_ == null) return _copy(context, t);
     try {
+      if (Platform.isLinux && !t.page && !await _opens(t.speaks)) throw t;
       await startProgram(with_.$1, with_.$2);
     } catch (_) {
       if (context.mounted) _copy(context, t);

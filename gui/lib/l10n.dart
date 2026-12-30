@@ -49,10 +49,15 @@ String tr(String english, [Map<String, Object?> args = const {}]) {
   });
 }
 
-/// Whether the panel is on a Mac, and what it calls the system that yamabiko can
-/// be a service of.
+/// Whether the panel is on a Mac, or on Linux, and what it calls the system that
+/// yamabiko can be a service of.
 bool get onMac => defaultTargetPlatform == TargetPlatform.macOS;
-String get system => onMac ? 'macOS' : 'Windows';
+bool get onLinux => defaultTargetPlatform == TargetPlatform.linux;
+String get system => onMac
+    ? 'macOS'
+    : onLinux
+        ? 'Linux'
+        : 'Windows';
 
 /// parseLang reads what saveLang wrote: a language's code. Anything else is
 /// null, and the panel is in English.
@@ -140,7 +145,6 @@ class _LangScopeState extends State<LangScope> {
 const Map<String, String> ja = {
   // The bar across the top, the tray and the look.
   'Service': '運行',
-  'Apps': 'アプリ',
   'Names': 'ドメイン',
   'Connections': '接続',
   'Log': 'ログ',
@@ -283,26 +287,9 @@ const Map<String, String> ja = {
   'here': 'このマシン',
   'hop {n}': 'ホップ {n}',
 
-  // The apps page.
-  'Routing by application': 'アプリ別ルーティング',
-  'Add app': 'アプリを追加',
-  'Add application': 'アプリを追加',
-  'executable, e.g. cs2.exe': '実行ファイル名（例：cs2.exe）',
   'Add': '追加',
-  'Drag apps between columns. Direct = bypass tunnel · Smart = overseas DNS + tunnel · Proxy = fully tunnelled.':
-      'アプリを列の間でドラッグします。直結 = トンネルを経由しない · スマート = 海外 DNS + トンネル · プロキシ = すべてトンネル経由。',
-  'Per-app routing ON': 'アプリ別ルーティング：オン',
-  'Per-app routing OFF': 'アプリ別ルーティング：オフ',
-  'Smart DNS': 'スマート DNS',
-  'Smart apps resolve via this overseas resolver (foreign IPs). Direct apps bypass the tunnel, straight out the physical NIC.':
-      'スマートのアプリはこの海外リゾルバーで名前を解決します（海外の IP）。直結のアプリはトンネルを経由せず、物理 NIC から直接出ます。',
   'Direct': '直結',
-  'bypass tunnel': 'トンネルを経由しない',
-  'Smart': 'スマート',
-  'overseas DNS + tunnel': '海外 DNS + トンネル',
   'Proxy': 'プロキシ',
-  'fully tunnelled': 'すべてトンネル経由',
-  'drop apps here': 'ここにアプリをドロップ',
 
   // The names page.
   'Tunnel': 'トンネル',
@@ -310,14 +297,11 @@ const Map<String, String> ja = {
   'As its address': 'アドレスに従う',
   'served domestically, by a probe': '国内から配信（プローブで判定）',
   'served from abroad, by a probe': '国外から配信（プローブで判定）',
+  "a name of this network's own": 'このネットワーク内の名前',
   'served domestically, as the rest of its site': '国内から配信（同じサイトに合わせて）',
   'served from abroad, as the rest of its site': '国外から配信（同じサイトに合わせて）',
   'no rule covers it': '該当するルールなし',
   'rule {rule}': 'ルール：{rule}',
-  'the rules could not be read: {error}': 'ルールを読み込めませんでした：{error}',
-  '{name}: no rule covers it, and it has not been probed yet. It is sorted the first time it is looked up.':
-      '{name}：該当するルールがなく、まだプローブもされていません。最初に問い合わせがあったときに振り分けられます。',
-  'Saved. The rules are in effect.': '保存しました。ルールは適用されています。',
   'Names are not sorted': 'ドメイン名は振り分けられていません',
   'Every name goes the way its address goes. Sorting is off, or yamabiko runs as a local proxy, which does not sort names.':
       'どのドメイン名も、そのアドレスと同じ経路を通ります。ドメイン名の振り分けがオフになっているか、yamabiko がローカルプロキシとして動作しています（この場合、振り分けは行われません）。',
@@ -334,9 +318,6 @@ const Map<String, String> ja = {
   'Routes added': '作成したルート',
   '{out} out, {in} in, {failed} failed': 'トンネル外 {out}、トンネル内 {in}、失敗 {failed}',
   '{out} out, {in} in': 'トンネル外 {out}、トンネル内 {in}',
-  'Find, or Enter to ask which way a name would go': '検索、または Enter で行き先を調べる',
-  'The most specific rule wins: an exact name, then the longest suffix, then a keyword.':
-      '最も具体的なルールが優先されます：完全一致、最長のサフィックス、キーワードの順です。',
   'nothing found': '見つかりません',
   'Choose which way it goes': '行き先を選ぶ',
   '{name} and all under it': '{name} とその配下すべて',
@@ -345,21 +326,19 @@ const Map<String, String> ja = {
   'Keyword': 'キーワード',
   'List': '一覧',
   'Block': 'ブロック',
-  'Connected now': '接続中のアプリ',
+  'Connected now': '接続中',
   'The file was changed elsewhere since it was read here. Reload it first.':
       '読み込んだ後にファイルが別の場所で変更されています。先に再読み込みしてください。',
-  'Ask': '調べる',
   'Rules': 'ルール',
   'Sort names that no rule covers': 'ルールにない名前も振り分ける',
   'Add a rule': 'ルールを追加',
-  'Save rules': 'ルールを保存',
   'Remove': '削除',
-  'Recent': '最近',
   'No names looked up yet.': 'まだ問い合わせはありません。',
   'a route into the tunnel': 'トンネル内へのルート',
   'a route out of the tunnel': 'トンネル外へのルート',
 
   // The connections page.
+  'Default': '既定',
   'Program or address': 'プログラムまたはアドレス',
   'No connections just now.': '現在、接続はありません。',
   'All': 'すべて',
@@ -517,15 +496,183 @@ const Map<String, String> ja = {
   'Through the tunnel': 'トンネル経由',
   'Networks that go direct as well': 'ほかに直結するネットワーク',
   'A home network or an office, for example.': '自宅や職場のネットワークなど。',
-  'Rules about addresses': 'アドレスのルール',
-  'Rules about names are on the Names page.': 'ドメイン名のルールは「ドメイン」ページにあります。',
-  'A rule that ends in a lane\'s name goes by that lane\'s server.':
-      '支線の名前で終わるルールの対象は、その支線のサーバーを通ります。',
-  'A rule that ends in a lane\'s name goes by that lane\'s server. Lanes need servers and the adapter.':
-      '支線の名前で終わるルールの対象は、その支線のサーバーを通ります。サーバーとアダプターが必要です。',
   'a server': 'サーバーを選択',
+  // The table of rules.
+  'A category of the community\'s lists: netflix, openai, category-ads-all.':
+      'コミュニティの一覧にあるカテゴリです（netflix、openai、category-ads-all など）。',
+  'A device that has this machine for its gateway.': 'このマシンをゲートウェイにしている端末です。',
+  'A file beside the configuration, or an https address.':
+      '設定ファイルと同じ場所のファイル、または https のアドレスです。',
+  'A keyword has no spaces.': 'キーワードに空白は使えません。',
+  'A list at an address is fetched over https.': 'アドレスで指定する一覧は https だけです。',
+  'A quote is not closed.': '引用符が閉じていません。',
+  'About': '対象',
+  'Kind': '種類',
+  'On': 'オン',
+  'Off': 'オフ',
+  'Categories are from': 'カテゴリの取得元',
+  'Country': '国',
+  'Device': '端末',
+  'In Lua, true of the connections it is about. Or a file, as office.lua.':
+      'Lua の式で、対象の接続のとき真になるものです。office.lua のようなファイル名でもかまいません。',
+  'Is it {name}?': '{name} ではありませんか？',
+  'It goes round without an end.': '終わらない繰り返しです。',
+  'It is one condition: two are joined by and, not by a comma.':
+      '条件は 1 つです。2 つの条件はカンマではなく and でつなぎます。',
+  'Its address decides, and that is not known.': 'アドレスで決まりますが、アドレスがわかりません。',
+  'Names with this in them.': 'この語を含むドメイン名です。',
+  'Network': 'ネットワーク',
+  'No. {n}': '{n} 番',
+  'Place': '順番',
+  'Read from the top: the first that fits counts. Among those about names and networks it is the closest, wherever it stands.':
+      '上から順に調べ、最初に当てはまるルールを使います。ドメイン名とネットワークのルールの間では、位置にかかわらず、より具体的なものを使います。',
+  'Something is missing at the end.': '末尾に何かが足りません。',
+  'TCP port': 'TCP ポート',
+  'UDP port': 'UDP ポート',
+  'The name and all under it.': 'そのドメイン名と、その下のすべてです。',
+  'The networks registered there.': 'その国に登録されたネットワークです。',
+  'There is no country {what}. One is two letters, as jp is.':
+      '国 {what} はありません。jp のように 2 文字で書きます。',
+  'There is no file {name}.': 'ファイル {name} がありません。',
+  'There is no server and no lane {name}.': '{name} というサーバーも支線もありません。',
+  'There is no such category.': 'そのカテゴリはありません。',
+  'There is no word {name}. There are {words}.':
+      '{name} という語はありません。使えるのは {words} です。',
+  'To compare {name} is ==.': '{name} を比べるには == を使います。',
+  'Try it': '試す',
+  'What is meant by {what}?': '{what} の意味がわかりません。',
+  'name or address': 'ドメイン名またはアドレス',
+  'With the adapter only.': 'アダプター使用時のみ。',
+  '{a} is {b} in Lua.': 'Lua では {a} を {b} と書きます。',
+  '{name} needs local before it.': '{name} の前に local が必要です。',
+  '{what} is no port. One is 22, several are 6881-6999, and * is any.':
+      '{what} はポートではありません。1 つなら 22、範囲なら 6881-6999、* はすべてです。',
+  '{what} is not a domain name.': '{what} はドメイン名ではありません。',
+  '{what} is not a network, as 203.0.113.0/24 is.':
+      '{what} はネットワークではありません。203.0.113.0/24 のように書きます。',
+  '{what} is not the address of a device, as 192.168.1.50 is.':
+      '{what} は端末のアドレスではありません。192.168.1.50 のように書きます。',
+  'A name for a server that rules go by, or for the nearest of several.':
+      'ルールで使うサーバーの名前です。複数なら最も近いものを使います。',
+  'A name for a server that rules go by, or for the nearest of several. It needs servers and the adapter.':
+      'ルールで使うサーバーの名前です。複数なら最も近いものを使います。サーバーとアダプターが必要です。',
+  'It is not a rule.': 'ルールではありません。',
+  '{name} cannot name a lane.': '{name} は支線の名前にできません。',
+  'A lane\'s name has letters, digits, - and _, 32 at most.':
+      '支線の名前に使えるのは文字、数字、-、_ で、32 文字までです。',
+  'As it says': 'スクリプトの指定',
+  'In Lua, what it goes by: \'Tokyo\', or \'direct\'. Or a file, as route.lua.':
+      'Lua で行き先（\'Tokyo\'、\'direct\' など）を返します。route.lua のようなファイル名でもかまいません。',
+  'It says yes or no: choose a way for it.': '真偽だけが返ります。経由を選んでください。',
+  '{name} is no server and no lane that is written out in it.':
+      '{name} は、スクリプトに書かれたサーバーや支線ではありません。',
+  'What it says is not where to go.': 'スクリプトが返したものは行き先ではありません。',
+  // What is asked first.
+  'An application': 'アプリケーション',
+  'started by {name}': '{name} が起動',
+  'Waiting for an answer': '回答待ち',
+  'All later': 'すべて後で',
+  'Allow': '許可',
+  'Allowed': '許可済み',
+  'Not answered': '未回答',
+  'Ask again': '次回確認する',
+  'Change the answer': '回答を変更',
+  'Asked': '確認',
+  'Ask first': '先に確認',
+  'Program tree': 'プログラムと子',
+  'The program, and all that it starts.': 'そのプログラムと、そこから起動するすべてのプログラムです。',
+  'Asked once for each site. Once allowed, it goes by the rules below.':
+      'サイトごとに 1 度確認します。許可すると、下のルールに従います。',
+  'Only a rule about who connects can ask first.':
+      '先に確認できるのは、プログラム、ポート、端末、Lua のルールだけです。',
+  'Nobody can be asked here.': 'ここでは確認できません。',
+  'Answer': '回答',
+  'Time': '日時',
+  // What is wrong with a line of Lua.
+  'By its file name. A script goes by its own, as fetch.py.':
+      'ファイル名で指定します。スクリプトは fetch.py のように、それ自体の名前で指定します。',
+  'Line {n}: {why}': '{n} 行目：{why}',
+  'line {n}': '{n} 行目',
+  'It fails for some connections ({what}): {why}': '一部の接続で失敗します（{what}）：{why}',
+  'There is no word {name}.': '{name} という語はありません。',
+  'There is no word {name}. A server or a lane is written in quotes: {quoted}.':
+      '{name} という語はありません。サーバーや支線の名前は引用符で囲みます：{quoted}。',
+  'There is no word {name}. It is {word}, in lower case.':
+      '{name} という語はありません。小文字で {word} と書きます。',
+  'It is empty.': '内容がありません。',
+  'Write elseif as one word.': 'elseif は 1 語で書きます。',
+  'not applies only to what follows it. Write ~= instead.':
+      'not は直後の語にだけかかります。~= を使ってください。',
+  'A table of {n} is built for every connection. Put the names in a file, and use list(\'names.txt\').':
+      '{n} 件の表が接続のたびに作り直されます。名前はファイルに入れ、list(\'names.txt\') で調べてください。',
+  '{name} needs its text written out: {name}(\'…\').':
+      '{name} には文字列をそのまま書きます：{name}(\'…\')。',
+  'There is no value to take {name} from.': '{name} を取り出す値がありません。',
+  '{a} cannot be compared with {b}.': '{a} と {b} は比べられません。',
+  'A pattern cannot end in %.': 'パターンの末尾に % は使えません。',
+  '{what} cannot be used in a pattern.': 'パターンに {what} は使えません。',
+  'A [ in the pattern has no ].': 'パターンの [ に対応する ] がありません。',
+  'The pattern {what} cannot be read.': 'パターン {what} を読み取れません。',
+  '{name} is a number: {n}, without quotes.': '{name} は数値です。引用符なしで {n} と書きます。',
+  'weekday is a number from 1, Monday, to 7.': 'weekday は 1（月曜）から 7 までの数値です。',
+  '{name} is a number from {from} to {to}.': '{name} は {from} から {to} までの数値です。',
+  '{name} is true or false. Write {name}, or not {name}.':
+      '{name} は真偽です。{name} または not {name} と書きます。',
+  '{name} is text, in quotes.': '{name} は文字列です。引用符で囲みます。',
+  '{name} is in lower case: {what}.': '{name} は小文字です。{what} と書きます。',
+  'path has / between its parts, on Windows too.':
+      'path の区切りは、Windows でも / です。',
+  'app is the file name alone. The whole path is path.':
+      'app はファイル名だけです。フルパスは path を使います。',
+  'time is written as \'07:30\'.': 'time は \'07:30\' のように書きます。',
+  '{name} is one address. For a network write cidr(\'{what}\').':
+      '{name} は 1 つのアドレスです。ネットワークは cidr(\'{what}\') と書きます。',
+  'device is one address. For a network add a rule of the kind Device.':
+      'device は 1 つのアドレスです。ネットワークには「端末」のルールを追加してください。',
+  '{name} is an address, as 192.168.1.50.': '{name} は 192.168.1.50 のようなアドレスです。',
+  'A name in other letters is written as it is asked for, beginning with xn--.':
+      '英字以外のドメイン名は xn-- で始まる形で書きます。',
+  '* has no meaning here. For the name and all under it write suffix(\'{what}\').':
+      'ここでは * に特別な意味はありません。その下のすべてを含めるには suffix(\'{what}\') と書きます。',
+  'host is the name alone, as www.example.com.':
+      'host は www.example.com のようなドメイン名だけです。',
+  'The site of that is {site}. For the name alone write host == \'{what}\'.':
+      'そのサイトは {site} です。そのドメイン名だけなら host == \'{what}\' と書きます。',
+  '. in a pattern is any character. For the name and all under it write suffix(\'{what}\').':
+      'パターンの . は任意の 1 文字です。その下のすべてを含めるには suffix(\'{what}\') と書きます。',
+  'Port 53 is DNS, which yamabiko answers itself. Use a rule about names.':
+      'ポート 53 は DNS で、yamabiko が自分で応答します。ドメイン名のルールを使ってください。',
+  'There is no {name}=. There are {words}.': '{name}= はありません。使えるのは {words} です。',
+  'Its address decides. Add addr=.': 'アドレスで決まります。addr= を加えてください。',
+  'It should go by {want}, and goes by {goes}.': '{want} を通るはずが、{goes} を通ります。',
+  'It should go by {want}: {why}': '{want} を通るはずです：{why}',
+  '{what} is not valid.': '{what} は正しくありません。',
+  'It needs host= or addr=.': 'host= または addr= が必要です。',
+  'A server has yet to answer.': 'サーバーの応答を待っています。',
+  '{a} and {b} cannot be put together ({what}).':
+      '{a} と {b} は組み合わせられません（{what}）。',
+  'What is called there is not a function.': '呼び出しているのは関数ではありません。',
+  'That is by the rule {rule}.': 'ルール {rule} によります。',
+  'run by {name}': '{name} で実行',
+  'Goes before the rules. Drag it to give it another place.':
+      'ほかのルールより先に使います。ドラッグで順番を変えられます。',
+  'Today': '今日',
+  'Mon': '月',
+  'Tue': '火',
+  'Wed': '水',
+  'Thu': '木',
+  'Fri': '金',
+  'Sat': '土',
+  'Sun': '日',
+  'Tried for {at}': '{at} として試しました',
+  'The rules as they are now cannot be used, and those before hold: {why}':
+      'いまのルールは使えないため、前のルールのまま動いています：{why}',
+  'Blocked by your answer': '回答によりブロック',
+  'Too many connections wait': '待っている接続が多すぎます',
+  'nearest of {n}': '{n} 台のうち最も近いもの',
   'Add a lane': '支線を追加',
   'Resolvers for the adapter': 'アダプターのリゾルバー',
+  'Asked through the tunnel.': 'トンネル経由で問い合わせます。',
   'Where names are asked': 'ドメイン名の問い合わせ先',
   'With resolvers of its own, the adapter asks through the tunnel.':
       'アダプターにリゾルバーを設定すると、トンネル経由で問い合わせます。',
@@ -533,8 +680,6 @@ const Map<String, String> ja = {
   'These': '指定する',
   'The system\'s, left as they are': 'システムの設定のまま',
   'Sorting names': 'ドメイン名の振り分け',
-  'With the adapter only. The rules are on the Names page.':
-      'アダプター使用時のみ。ルールは「ドメイン」ページにあります。',
   'Sort names': 'ドメイン名で振り分ける',
   'Off: by address alone.': 'オフの場合はアドレスだけで振り分けます。',
   'A probe through the tunnel asks what a client on a domestic network would be told, and the name goes direct where the answer is domestic.':
@@ -555,6 +700,7 @@ const Map<String, String> ja = {
   'The network a probe asks for': 'プローブで名乗るネットワーク',
   'A domestic network, /16 to /24: the probe asks what a client there would be told.':
       '国内のネットワーク（/16〜/24）。プローブは、そこのクライアントならどう答えられるかを尋ねます。',
+  'Category': 'カテゴリ',
   'Lists': '一覧',
   'Lists at an address are fetched again after': 'アドレスで指定した一覧を取得し直す間隔',
   'A rule may name a list by its https address. A copy is kept, and fetched again once it is this old. 0 fetches a list once and keeps it.':
@@ -614,6 +760,8 @@ const Map<String, String> ja = {
   'Transport and disguise': '転送方式と偽装',
   'Each server has its own.': 'サーバーごとに設定します。',
   'UDP unless the path does not pass it.': '経路が UDP を通さない場合を除き、UDP を使います。',
+  'The server has to run with -transport auto.':
+      'サーバーも -transport auto で動かす必要があります。',
   'It needs WinDivert\'s two files beside yamabiko.exe, and a game\'s anti-cheat may refuse its driver.':
       'WinDivert の 2 つのファイルを yamabiko.exe と同じフォルダーに置く必要があります。ゲームのアンチチートがそのドライバーを拒むことがあります。',
   'Fake-TCP': 'fake-TCP',
@@ -626,8 +774,8 @@ const Map<String, String> ja = {
   'As a visit to a site': 'サイトの閲覧に見せる',
   'None': 'なし',
   'Site': 'サイト',
-  'Empty: chosen, and changed where the network cuts it off.':
-      '空欄の場合は自動で選び、遮断されると切り替えます。',
+  'Empty: chosen, and changed where the network cuts it off. Of several, with commas, one that gets through is used.':
+      '空欄の場合は自動で選び、遮断されると切り替えます。カンマ区切りで複数入力すると、通るものを使います。',
   'The network cuts this one off: another is visited.':
       'このサイト名はネットワークに遮断されるため、別のサイトを使用しています。',
   'Paths and sessions': '経路とセッション',
@@ -636,6 +784,9 @@ const Map<String, String> ja = {
   'A new session about every': '新しいセッションに切り替える間隔（おおよそ）',
   'From fresh source ports, with a handshake of its own; connections go on across it. Empty: 15 minutes for one that looks like a visit to a site, never for another. 0: never.':
       '新しい送信元ポートと独自のハンドシェイクで作り直します。接続はそのまま続きます。空欄：サイトの閲覧に見せるものは約 15 分、それ以外は切り替えない。0：切り替えない。',
+  'When a flow is cut, go on by another': 'フローが切られたら別のフローで続ける',
+  'Some networks end each after a few dozen packets. Off, the session is made anew.':
+      '数十パケットでフローを切るネットワークがあります。オフの場合、切られるとセッションを作り直します。',
   'Keepalive every': 'キープアライブの間隔',
   'What an idle session sends so that the path keeps it.':
       'アイドル中のセッションを経路に保持させるために送ります。',
@@ -834,6 +985,13 @@ const Map<String, String> ja = {
   'Joining …': '参加処理中…',
   'An invitation is for one machine and valid for a day. If this one fails, request another.':
       '招待は 1 台限り、有効期間は 1 日です。参加できない場合は、新しい招待を発行してください。',
+  'No answer from the internet. The connection here may be down, or not let UDP through.':
+      'インターネットから応答がありません。この回線が切れているか、UDP が通らない可能性があります。',
+  'The other machine does not answer. Check that it is on and yamabiko runs there.':
+      '相手の端末が応答しません。電源が入っていて、yamabiko が動作しているか確認してください。',
+  'The routers in between do not allow a direct connection. Turn on IPv6 at both ends, or add a server to the network.':
+      'ルーターの制限により直接接続できません。両側で IPv6 を有効にするか、ネットワークにサーバーを追加してください。',
+  'No direct way': '直接接続不可',
   'This machine was removed from the network': 'この端末はネットワークから除外されました',
   'A new invitation lets it join again.': '新しい招待で再び参加できます。',
   'Join again': '再参加',
@@ -913,7 +1071,6 @@ const Map<String, String> ja = {
 const Map<String, String> zh = {
   // The bar across the top, the tray and the look.
   'Service': '运行',
-  'Apps': '应用',
   'Names': '域名',
   'Connections': '连接',
   'Log': '日志',
@@ -1052,40 +1209,20 @@ const Map<String, String> zh = {
   'Route': '路径',
   'here': '本机',
   'hop {n}': '第 {n} 跳',
-  // The apps page.
-  'Routing by application': '按应用分流',
-  'Add app': '添加应用',
-  'Add application': '添加应用',
-  'executable, e.g. cs2.exe': '可执行文件名，例如 cs2.exe',
   'Add': '添加',
-  'Drag apps between columns. Direct = bypass tunnel · Smart = overseas DNS + tunnel · Proxy = fully tunnelled.':
-      '在各列之间拖动应用。直连 = 不经隧道 · 智能 = 境外 DNS + 隧道 · 代理 = 全部经隧道。',
-  'Per-app routing ON': '按应用分流：开',
-  'Per-app routing OFF': '按应用分流：关',
-  'Smart DNS': '智能 DNS',
-  'Smart apps resolve via this overseas resolver (foreign IPs). Direct apps bypass the tunnel, straight out the physical NIC.':
-      '“智能”应用使用此境外解析器解析域名（得到境外 IP）。“直连”应用不经隧道，直接使用物理网卡。',
   'Direct': '直连',
-  'bypass tunnel': '不经隧道',
-  'Smart': '智能',
-  'overseas DNS + tunnel': '境外 DNS + 隧道',
   'Proxy': '代理',
-  'fully tunnelled': '全部经隧道',
-  'drop apps here': '将应用拖到此处',
   // The names page.
   'Tunnel': '隧道',
   'Blocked': '已拦截',
   'As its address': '按地址',
   'served domestically, by a probe': '境内（探测判定）',
   'served from abroad, by a probe': '境外（探测判定）',
+  "a name of this network's own": '本地网络自己的域名',
   'served domestically, as the rest of its site': '境内（与同站点一致）',
   'served from abroad, as the rest of its site': '境外（与同站点一致）',
   'no rule covers it': '没有匹配的规则',
   'rule {rule}': '规则：{rule}',
-  'the rules could not be read: {error}': '无法读取规则：{error}',
-  '{name}: no rule covers it, and it has not been probed yet. It is sorted the first time it is looked up.':
-      '{name}：没有匹配的规则，尚未探测。首次查询时自动判定。',
-  'Saved. The rules are in effect.': '已保存。规则已生效。',
   'Names are not sorted': '域名未分流',
   'Every name goes the way its address goes. Sorting is off, or yamabiko runs as a local proxy, which does not sort names.':
       '所有域名均按其地址分流。域名分流已关闭，或 yamabiko 以代理模式运行（该模式不支持域名分流）。',
@@ -1102,9 +1239,6 @@ const Map<String, String> zh = {
   'Routes added': '已加路由',
   '{out} out, {in} in, {failed} failed': '隧道外 {out}，隧道内 {in}，失败 {failed}',
   '{out} out, {in} in': '隧道外 {out}，隧道内 {in}',
-  'Find, or Enter to ask which way a name would go': '查找，或按回车查询域名的去向',
-  'The most specific rule wins: an exact name, then the longest suffix, then a keyword.':
-      '优先采用最具体的规则：依次为完整域名、最长的后缀、关键字。',
   'nothing found': '未找到',
   'Choose which way it goes': '选择去向',
   '{name} and all under it': '{name} 及其下所有域名',
@@ -1116,17 +1250,15 @@ const Map<String, String> zh = {
   'Connected now': '正在联网',
   'The file was changed elsewhere since it was read here. Reload it first.':
       '文件已在别处修改，请先重新加载。',
-  'Ask': '查询',
   'Rules': '规则',
   'Sort names that no rule covers': '自动分流未匹配规则的域名',
   'Add a rule': '添加规则',
-  'Save rules': '保存规则',
   'Remove': '删除',
-  'Recent': '最近',
   'No names looked up yet.': '暂无查询。',
   'a route into the tunnel': '经隧道的路由',
   'a route out of the tunnel': '不经隧道的路由',
   // The connections page.
+  'Default': '默认',
   'Program or address': '程序或地址',
   'No connections just now.': '当前没有连接。',
   'All': '全部',
@@ -1280,15 +1412,178 @@ const Map<String, String> zh = {
   'Through the tunnel': '经隧道',
   'Networks that go direct as well': '其他直连网段',
   'A home network or an office, for example.': '例如家庭或办公室的网络。',
-  'Rules about addresses': '地址规则',
-  'Rules about names are on the Names page.': '域名规则在“域名”页。',
-  'A rule that ends in a lane\'s name goes by that lane\'s server.':
-      '规则以分线名称结尾时，匹配的流量使用该分线的服务器。',
-  'A rule that ends in a lane\'s name goes by that lane\'s server. Lanes need servers and the adapter.':
-      '规则以分线名称结尾时，匹配的流量使用该分线的服务器。需要已添加服务器，并使用网卡模式。',
   'a server': '选择服务器',
+  // The table of rules.
+  'A category of the community\'s lists: netflix, openai, category-ads-all.':
+      '社区名单中的分类，例如 netflix、openai、category-ads-all。',
+  'A device that has this machine for its gateway.': '以本机为网关的设备。',
+  'A file beside the configuration, or an https address.':
+      '配置旁边的文件，或 https 网址。',
+  'A keyword has no spaces.': '关键字不能有空格。',
+  'A list at an address is fetched over https.': '网址名单只能用 https。',
+  'A quote is not closed.': '引号没有成对。',
+  'About': '匹配',
+  'Kind': '种类',
+  'On': '启用',
+  'Off': '停用',
+  'Categories are from': '分类文件的网址',
+  'Country': '国家',
+  'Device': '设备',
+  'In Lua, true of the connections it is about. Or a file, as office.lua.':
+      '用 Lua 写，对匹配的连接为真。也可以填文件名，例如 office.lua。',
+  'Is it {name}?': '是不是 {name}？',
+  'It goes round without an end.': '循环没有结束。',
+  'It is one condition: two are joined by and, not by a comma.':
+      '只能是一个条件：两个条件用 and 连接，不用逗号。',
+  'Its address decides, and that is not known.': '由地址决定，而地址未知。',
+  'Names with this in them.': '含有该词的域名。',
+  'Network': '网段',
+  'No. {n}': '第 {n} 条',
+  'Place': '次序',
+  'Read from the top: the first that fits counts. Among those about names and networks it is the closest, wherever it stands.':
+      '从上往下，先匹配的生效。域名和网段的规则之间，更具体的生效，不论位置。',
+  'Something is missing at the end.': '末尾缺少内容。',
+  'TCP port': 'TCP 端口',
+  'UDP port': 'UDP 端口',
+  'The name and all under it.': '该域名及其所有子域名。',
+  'The networks registered there.': '登记在该国的网段。',
+  'There is no country {what}. One is two letters, as jp is.':
+      '没有国家 {what}。国家用两个字母，例如 jp。',
+  'There is no file {name}.': '没有文件 {name}。',
+  'There is no server and no lane {name}.': '没有名为 {name} 的服务器或分线。',
+  'There is no such category.': '没有这个分类。',
+  'There is no word {name}. There are {words}.': '没有 {name} 这个词，可用的有 {words}。',
+  'To compare {name} is ==.': '比较 {name} 要用 ==。',
+  'Try it': '试一条',
+  'What is meant by {what}?': '看不懂 {what}。',
+  'name or address': '域名或地址',
+  'With the adapter only.': '仅网卡模式。',
+  '{a} is {b} in Lua.': 'Lua 中 {a} 写作 {b}。',
+  '{name} needs local before it.': '{name} 前面要加 local。',
+  '{what} is no port. One is 22, several are 6881-6999, and * is any.':
+      '{what} 不是端口。一个写 22，一段写 6881-6999，* 表示任意。',
+  '{what} is not a domain name.': '{what} 不是域名。',
+  '{what} is not a network, as 203.0.113.0/24 is.':
+      '{what} 不是网段，应如 203.0.113.0/24。',
+  '{what} is not the address of a device, as 192.168.1.50 is.':
+      '{what} 不是设备地址，应如 192.168.1.50。',
+  'A name for a server that rules go by, or for the nearest of several.':
+      '供规则使用的服务器名称；设多台时用最近的一台。',
+  'A name for a server that rules go by, or for the nearest of several. It needs servers and the adapter.':
+      '供规则使用的服务器名称；设多台时用最近的一台。需要已添加服务器，并使用网卡模式。',
+  'It is not a rule.': '不是规则。',
+  '{name} cannot name a lane.': '{name} 不能用作分线名称。',
+  'A lane\'s name has letters, digits, - and _, 32 at most.':
+      '分线名称只能用文字、数字、- 和 _，最多 32 个字符。',
+  'As it says': '由脚本决定',
+  'In Lua, what it goes by: \'Tokyo\', or \'direct\'. Or a file, as route.lua.':
+      '用 Lua 写，得出去向，例如 \'Tokyo\'、\'direct\'。也可以填文件名，例如 route.lua。',
+  'It says yes or no: choose a way for it.': '结果只有真假，请选择经由。',
+  '{name} is no server and no lane that is written out in it.':
+      '{name} 不是脚本中写明的服务器或分线。',
+  'What it says is not where to go.': '脚本给出的不是去向。',
+  // What is asked first.
+  'An application': '某个应用',
+  'started by {name}': '由 {name} 启动',
+  'Waiting for an answer': '等待答复',
+  'All later': '全部稍后',
+  'Allow': '放行',
+  'Allowed': '已放行',
+  'Not answered': '未答复',
+  'Ask again': '下次询问',
+  'Change the answer': '更改答复',
+  'Asked': '询问',
+  'Ask first': '先询问',
+  'Program tree': '程序及子程序',
+  'The program, and all that it starts.': '该程序及其启动的所有程序。',
+  'Asked once for each site. Once allowed, it goes by the rules below.':
+      '每个网站询问一次；放行后按下方的规则处理。',
+  'Only a rule about who connects can ask first.': '只有按程序、端口、设备或 Lua 的规则可以先询问。',
+  'Nobody can be asked here.': '当前无法询问。',
+  'Answer': '答复',
+  'Time': '时间',
+  // What is wrong with a line of Lua.
+  'By its file name. A script goes by its own, as fetch.py.':
+      '按文件名。脚本按自身的文件名，例如 fetch.py。',
+  'Line {n}: {why}': '第 {n} 行：{why}',
+  'line {n}': '第 {n} 行',
+  'It fails for some connections ({what}): {why}': '部分连接会出错（{what}）：{why}',
+  'There is no word {name}.': '没有 {name} 这个词。',
+  'There is no word {name}. A server or a lane is written in quotes: {quoted}.':
+      '没有 {name} 这个词。服务器和分线的名称要加引号：{quoted}。',
+  'There is no word {name}. It is {word}, in lower case.':
+      '没有 {name} 这个词，应为小写的 {word}。',
+  'It is empty.': '内容为空。',
+  'Write elseif as one word.': 'elseif 要连写。',
+  'not applies only to what follows it. Write ~= instead.':
+      'not 只作用于紧跟其后的词，请改用 ~=。',
+  'A table of {n} is built for every connection. Put the names in a file, and use list(\'names.txt\').':
+      '{n} 项的表会在每次连接时重建。请把名称放进文件，用 list(\'names.txt\') 查询。',
+  '{name} needs its text written out: {name}(\'…\').':
+      '{name} 的内容要直接写出：{name}(\'…\')。',
+  'There is no value to take {name} from.': '没有可以取 {name} 的值。',
+  '{a} cannot be compared with {b}.': '{a} 不能与 {b} 比较。',
+  'A pattern cannot end in %.': '模式不能以 % 结尾。',
+  '{what} cannot be used in a pattern.': '模式中不能使用 {what}。',
+  'A [ in the pattern has no ].': '模式中的 [ 没有对应的 ]。',
+  'The pattern {what} cannot be read.': '模式 {what} 无法识别。',
+  '{name} is a number: {n}, without quotes.': '{name} 是数字，写 {n}，不加引号。',
+  'weekday is a number from 1, Monday, to 7.': 'weekday 是 1 到 7 的数字，星期一为 1。',
+  '{name} is a number from {from} to {to}.': '{name} 是 {from} 到 {to} 的数字。',
+  '{name} is true or false. Write {name}, or not {name}.':
+      '{name} 只有真假，直接写 {name} 或 not {name}。',
+  '{name} is text, in quotes.': '{name} 是文字，要加引号。',
+  '{name} is in lower case: {what}.': '{name} 是小写的，应为 {what}。',
+  'path has / between its parts, on Windows too.': 'path 用 / 分隔，Windows 上也一样。',
+  'app is the file name alone. The whole path is path.':
+      'app 只是文件名，完整路径用 path。',
+  'time is written as \'07:30\'.': 'time 写作 \'07:30\'。',
+  '{name} is one address. For a network write cidr(\'{what}\').':
+      '{name} 是单个地址，网段用 cidr(\'{what}\')。',
+  'device is one address. For a network add a rule of the kind Device.':
+      'device 是单个地址，网段请另加一条“设备”规则。',
+  '{name} is an address, as 192.168.1.50.': '{name} 是地址，例如 192.168.1.50。',
+  'A name in other letters is written as it is asked for, beginning with xn--.':
+      '非英文域名要写成以 xn-- 开头的形式。',
+  '* has no meaning here. For the name and all under it write suffix(\'{what}\').':
+      '这里的 * 没有特殊含义。要包含所有子域名，请用 suffix(\'{what}\')。',
+  'host is the name alone, as www.example.com.':
+      'host 只是域名，例如 www.example.com。',
+  'The site of that is {site}. For the name alone write host == \'{what}\'.':
+      '它的站点是 {site}。只匹配该域名请用 host == \'{what}\'。',
+  '. in a pattern is any character. For the name and all under it write suffix(\'{what}\').':
+      '模式中的 . 匹配任意字符。要包含所有子域名，请用 suffix(\'{what}\')。',
+  'Port 53 is DNS, which yamabiko answers itself. Use a rule about names.':
+      '53 端口是 DNS，由 yamabiko 自行应答。请改用域名规则。',
+  'There is no {name}=. There are {words}.': '没有 {name}=，可用的有 {words}。',
+  'Its address decides. Add addr=.': '由地址决定，请加上 addr=。',
+  'It should go by {want}, and goes by {goes}.': '应走 {want}，实际走 {goes}。',
+  'It should go by {want}: {why}': '应走 {want}：{why}',
+  '{what} is not valid.': '{what} 无效。',
+  'It needs host= or addr=.': '需要 host= 或 addr=。',
+  'A server has yet to answer.': '服务器尚未应答。',
+  '{a} and {b} cannot be put together ({what}).': '{a} 和 {b} 不能一起运算（{what}）。',
+  'What is called there is not a function.': '调用的不是函数。',
+  'That is by the rule {rule}.': '依据规则 {rule}。',
+  'run by {name}': '由 {name} 运行',
+  'Goes before the rules. Drag it to give it another place.': '先于其他规则；拖动可调整次序。',
+  'Today': '今天',
+  'Mon': '周一',
+  'Tue': '周二',
+  'Wed': '周三',
+  'Thu': '周四',
+  'Fri': '周五',
+  'Sat': '周六',
+  'Sun': '周日',
+  'Tried for {at}': '按 {at} 试算',
+  'The rules as they are now cannot be used, and those before hold: {why}':
+      '规则当前有错误，仍按之前的规则运行：{why}',
+  'Blocked by your answer': '按答复拦截',
+  'Too many connections wait': '等待的连接过多',
+  'nearest of {n}': '{n} 台中最近的',
   'Add a lane': '添加分线',
   'Resolvers for the adapter': '网卡的解析器',
+  'Asked through the tunnel.': '经隧道查询。',
   'Where names are asked': '域名查询使用的解析器',
   'With resolvers of its own, the adapter asks through the tunnel.':
       '为网卡设置解析器后，域名经隧道查询。',
@@ -1296,7 +1591,6 @@ const Map<String, String> zh = {
   'These': '指定',
   'The system\'s, left as they are': '保持系统设置',
   'Sorting names': '域名分流',
-  'With the adapter only. The rules are on the Names page.': '仅网卡模式。规则在“域名”页。',
   'Sort names': '按域名分流',
   'Off: by address alone.': '关闭后仅按地址分流。',
   'A probe through the tunnel asks what a client on a domestic network would be told, and the name goes direct where the answer is domestic.':
@@ -1317,6 +1611,7 @@ const Map<String, String> zh = {
   'The network a probe asks for': '探测所代表的网段',
   'A domestic network, /16 to /24: the probe asks what a client there would be told.':
       '境内网段，/16 至 /24。探测以该网段客户端的身份查询。',
+  'Category': '分类',
   'Lists': '名单',
   'Lists at an address are fetched again after': '网址名单的更新间隔',
   'A rule may name a list by its https address. A copy is kept, and fetched again once it is this old. 0 fetches a list once and keeps it.':
@@ -1373,6 +1668,7 @@ const Map<String, String> zh = {
   'Transport and disguise': '传输与伪装',
   'Each server has its own.': '每台服务器分别设置。',
   'UDP unless the path does not pass it.': '通常使用 UDP，线路不放行 UDP 时再更换。',
+  'The server has to run with -transport auto.': '服务器也须以 -transport auto 运行。',
   'It needs WinDivert\'s two files beside yamabiko.exe, and a game\'s anti-cheat may refuse its driver.':
       '需将 WinDivert 的两个文件放入 yamabiko.exe 所在的文件夹；部分游戏的反作弊系统可能拒绝其驱动。',
   'Fake-TCP': 'fake-TCP',
@@ -1385,8 +1681,8 @@ const Map<String, String> zh = {
   'As a visit to a site': '伪装为访问网站',
   'None': '无',
   'Site': '网站',
-  'Empty: chosen, and changed where the network cuts it off.':
-      '留空则自动选择，被拦截时自动更换。',
+  'Empty: chosen, and changed where the network cuts it off. Of several, with commas, one that gets through is used.':
+      '留空则自动选择，被拦截时自动更换。可填多个，用逗号隔开，自动选用能通过的。',
   'The network cuts this one off: another is visited.': '该网站名被网络拦截，已改用其他网站。',
   'Paths and sessions': '路径与会话',
   'Each has its own source port, which routers may send another way. Traffic takes all that add speed.':
@@ -1394,6 +1690,9 @@ const Map<String, String> zh = {
   'A new session about every': '更换会话的间隔（大约）',
   'From fresh source ports, with a handshake of its own; connections go on across it. Empty: 15 minutes for one that looks like a visit to a site, never for another. 0: never.':
       '更换源端口并重新握手，已有连接不受影响。留空：伪装为访问网站时约 15 分钟，其他情况不更换。0：不更换。',
+  'When a flow is cut, go on by another': '一条流被切断时，换一条继续',
+  'Some networks end each after a few dozen packets. Off, the session is made anew.':
+      '有的网络让每条流只通过几十个包就切断。关闭后，切断时重建会话。',
   'Keepalive every': '保活间隔',
   'What an idle session sends so that the path keeps it.':
       '空闲时发送，使途中的网络设备保留该会话。',
@@ -1590,6 +1889,13 @@ const Map<String, String> zh = {
   'Joining …': '正在加入…',
   'An invitation is for one machine and valid for a day. If this one fails, request another.':
       '每份邀请限一台机器使用，一天内有效。若长时间未能加入，请重新获取邀请。',
+  'No answer from the internet. The connection here may be down, or not let UDP through.':
+      '互联网没有回应。本机网络可能已断开，或不放行 UDP。',
+  'The other machine does not answer. Check that it is on and yamabiko runs there.':
+      '对方没有回应。请确认那台机器已开机，且 yamabiko 正在运行。',
+  'The routers in between do not allow a direct connection. Turn on IPv6 at both ends, or add a server to the network.':
+      '两边的路由器不允许直连。请在两端打开 IPv6，或在网络中添加一台服务器。',
+  'No direct way': '无法直连',
   'This machine was removed from the network': '本机已被移出网络',
   'A new invitation lets it join again.': '可凭新的邀请重新加入。',
   'Join again': '重新加入',

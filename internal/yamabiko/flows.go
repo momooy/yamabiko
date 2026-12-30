@@ -4,10 +4,12 @@ package yamabiko
 
 import (
 	"context"
+	"errors"
 	"hash/maphash"
 	"net"
 	"net/netip"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -15,6 +17,7 @@ import (
 
 	"github.com/AFK-in-RL/tsubasa/netstack"
 	"github.com/AFK-in-RL/tsubasa/procmatch"
+	"github.com/AFK-in-RL/yamabiko/internal/approute"
 	"github.com/AFK-in-RL/yamabiko/internal/flows"
 	"github.com/AFK-in-RL/yamabiko/internal/names"
 )
@@ -29,7 +32,7 @@ type flowsView struct {
 	book  flows.Book
 	desk  *names.Desk  // knows which name an address was the answer for; nil without one
 	own   []netip.Addr // the adapter's: a connection from one goes into the tunnel
-	match procmatch.Matcher
+	match *procmatch.Latest
 	now   func() time.Time
 
 	mu   sync.Mutex
@@ -57,7 +60,10 @@ type flowView struct {
 	Addr    string `json:"addr"`
 	Exit    string `json:"exit,omitempty"` // none: outside the tunnel
 	Lane    string `json:"lane,omitempty"`
-	Counted bool   `json:"counted"` // up and down are known
+	By      string `json:"by,omitempty"`      // the rule that it went by
+	Line    int    `json:"line,omitempty"`    // and where in that, of a script
+	Refused bool   `json:"refused,omitempty"` // it was let go nowhere, by that
+	Counted bool   `json:"counted"`           // up and down are known
 	Up      uint64 `json:"up"`
 	Down    uint64 `json:"down"`
 	AgeMS   int64  `json:"age_ms"`
@@ -72,7 +78,7 @@ const (
 )
 
 func newFlowsView(own ...netip.Addr) *flowsView {
-	v := &flowsView{match: procmatch.New(), now: time.Now, seen: map[uint64]*seenFlow{}, salt: maphash.MakeSeed()}
+	v := &flowsView{match: &procmatch.Latest{Matcher: procmatch.New()}, now: time.Now, seen: map[uint64]*seenFlow{}, salt: maphash.MakeSeed()}
 	for _, a := range own {
 		if a.IsValid() {
 			v.own = append(v.own, a)
@@ -81,7 +87,7 @@ func newFlowsView(own ...netip.Addr) *flowsView {
 	// A connection that comes to nothing is over before the next look: whose
 	// it is, is found out as it opens.
 	v.book.Opened = func(f *flows.Flow) {
-		if p, ok := v.match.Lookup(f.Src.Addr(), f.Src.Port(), protoOf(f.UDP)); ok {
+		if p, ok := v.match.Find(procmatch.End{Proto: protoOf(f.UDP), Local: f.Src, Remote: f.Dst}); ok {
 			f.Note(p)
 		}
 	}
@@ -91,9 +97,7 @@ func newFlowsView(own ...netip.Addr) *flowsView {
 // nobodys finds no program: with an adapter of the system's, that says of no connection whose it is.
 type nobodys struct{}
 
-func (nobodys) Lookup(netip.Addr, uint16, procmatch.Proto) (p procmatch.Process, ok bool) { return }
-func (nobodys) All() []procmatch.Flow                                                     { return nil }
-func (nobodys) Refresh() error                                                            { return nil }
+func (nobodys) Read(...procmatch.End) (*procmatch.Table, error) { return nil, nil }
 
 func protoOf(udp bool) procmatch.Proto {
 	if udp {
@@ -129,7 +133,38 @@ type bookedDialer struct {
 	netstack.Dialer
 	view *flowsView
 	from func(context.Context) netip.AddrPort // the application's end
-	way  func(addr string) flows.Way
+	way  func(flowKey) flows.Way
+}
+
+// beside is the way of what goes outside the tunnel by a rule about who connects.
+func (a *appsRouter) beside(k flowKey) flows.Way {
+	w, _ := a.way(k)
+	return flows.Way{By: w.By, Line: w.Line}
+}
+
+var errRefused = errors.New("a rule has it go nowhere")
+
+// refused has it be seen that k is let go nowhere, by w.
+func (v *flowsView) refused(k flowKey, w approute.Way, apps *appsRouter) {
+	if v == nil {
+		return
+	}
+	var of procmatch.Process
+	name, why := "", errRefused
+	if apps != nil {
+		of, name = apps.router.Load().Is(k)
+	}
+	if name == "" {
+		name, _ = v.name(k.Dst.Addr())
+	}
+	if w.Failed != "" {
+		why = errors.New(w.Failed)
+	} else if w.Wish != (approute.Wish{}) {
+		why = errMayNot
+	}
+	if f := v.book.Refuse(k.UDP, k.Src, k.Dst, name, flows.Way{By: w.By, Line: w.Line}, why); f != nil && of.PID != 0 {
+		f.Note(of)
+	}
 }
 
 func (d bookedDialer) DialContext(ctx context.Context, network, addr string) (net.Conn, error) {
@@ -139,8 +174,8 @@ func (d bookedDialer) DialContext(ctx context.Context, network, addr string) (ne
 	if err == nil {
 		host, _ = d.view.name(dst)
 	}
-	f := d.view.book.Open(network[0] == 'u', d.from(ctx), netip.AddrPortFrom(dst.Unmap(), uint16(pn)), host)
-	f.GoesBy(d.way(addr))
+	k := flowKey{UDP: network[0] == 'u', Src: d.from(ctx), Dst: netip.AddrPortFrom(dst.Unmap(), uint16(pn))}
+	f := d.view.book.Open(k.UDP, k.Src, k.Dst, host, d.way(k))
 	c, err := d.Dialer.DialContext(ctx, network, addr)
 	if err != nil {
 		f.End(err)
@@ -157,18 +192,23 @@ func (v *flowsView) cut(name string) int {
 	})
 }
 
+// cutThose closes those of the connections that this program opened that are.
+func (v *flowsView) cutThose(are func(flowKey) bool) int {
+	return v.book.Cut(func(f *flows.Flow) bool { return are(flowKey{UDP: f.UDP, Src: f.Src, Dst: f.Dst}) })
+}
+
 // packets is one connection that is carried as packets.
 type packets struct {
-	flow  muxFlow
+	flow  flowKey
 	entry muxEntry
 	way   flows.Way
 }
 
-// look puts it together.
+// look puts it together. It is a monitor, and changes nothing of what is under way.
 func (v *flowsView) look(carried []packets, inUse string) []flowView {
 	now := v.now()
-	_ = v.match.Refresh() // without it nobody is named, and what is here is listed all the same
-	table := v.match.All()
+	all, _ := v.match.Read() // without it nobody is named, and what is here is listed all the same
+	table := all.All()
 	type end struct {
 		udp bool
 		at  netip.AddrPort
@@ -231,26 +271,24 @@ func (v *flowsView) look(carried []packets, inUse string) []flowView {
 
 	for _, f := range v.book.Look() {
 		up, down, last := f.Amounts()
-		way := f.Way()
 		proc, _ := f.Noted().(procmatch.Process)
 		if p, ok := whose(f.UDP, f.Src); ok && f.Problem() == "" {
 			proc = p
 		}
-		add(f.UDP, f.Src, f.Dst, f.Host, f.Began, proc, flowView{Exit: way.Exit, Lane: way.Lane,
+		add(f.UDP, f.Src, f.Dst, f.Host, f.Began, proc, flowView{Exit: f.Way.Exit, Lane: f.Way.Lane, By: f.Way.By, Line: f.Way.Line, Refused: f.Refused,
 			Counted: true, Up: up, Down: down, IdleMS: now.Sub(last).Milliseconds(), Problem: f.Problem()})
 	}
 	for _, c := range carried {
-		udp := c.flow.proto == 17
-		if c.flow.dst.Port() == 53 || c.entry.closing {
+		if c.flow.Dst.Port() == 53 || c.entry.closing {
 			continue // the names page has the questions; and one that is over is over
 		}
-		proc, _ := whose(udp, c.flow.src)
-		f := flowView{Exit: c.way.Exit, Lane: c.way.Lane, Counted: true, Up: c.entry.up, Down: c.entry.down,
+		proc, _ := whose(c.flow.UDP, c.flow.Src)
+		f := flowView{Exit: c.way.Exit, Lane: c.way.Lane, By: c.way.By, Line: c.way.Line, Counted: true, Up: c.entry.up, Down: c.entry.down,
 			IdleMS: now.Sub(c.entry.last).Milliseconds()}
-		if !udp && c.entry.down == 0 && now.Sub(c.entry.began) > openingFor {
+		if !c.flow.UDP && c.entry.down == 0 && now.Sub(c.entry.began) > openingFor {
 			f.Problem = noAnswerYet
 		}
-		add(udp, c.flow.src, c.flow.dst, "", c.entry.began, proc, f)
+		add(c.flow.UDP, c.flow.Src, c.flow.Dst, "", c.entry.began, proc, f)
 	}
 	me := uint32(os.Getpid())
 	for _, t := range table {
@@ -274,13 +312,5 @@ func (v *flowsView) look(carried []packets, inUse string) []flowView {
 
 // mine says whether a is the adapter's address; here, whether it is this
 // machine's.
-func (v *flowsView) mine(a netip.Addr) bool {
-	for _, o := range v.own {
-		if a == o {
-			return true
-		}
-	}
-	return false
-}
-
+func (v *flowsView) mine(a netip.Addr) bool { return slices.Contains(v.own, a) }
 func (v *flowsView) here(a netip.Addr) bool { return !a.IsValid() || a.IsLoopback() || v.mine(a) }

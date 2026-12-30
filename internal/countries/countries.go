@@ -86,3 +86,34 @@ func Sample(cc string) (netip.Prefix, bool) {
 	binary.BigEndian.PutUint32(a[:], c.sample)
 	return netip.PrefixFrom(netip.AddrFrom4(a), 24), true
 }
+
+type network struct {
+	lo   uint32
+	bits uint8
+	code [2]byte
+}
+
+// all is every network, in order of address, with its country.
+var all = sync.OnceValue(func() (out []network) {
+	for code, c := range table() {
+		for b := c.nets; len(b) >= 5; b = b[5:] {
+			out = append(out, network{binary.BigEndian.Uint32(b), b[4], [2]byte{code[0], code[1]}})
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].lo < out[j].lo })
+	return out
+})
+
+// Of is the code of the country that a's network is registered in, "" for none.
+func Of(a netip.Addr) string {
+	if a = a.Unmap(); !a.Is4() {
+		return ""
+	}
+	b := a.As4()
+	v, nets := binary.BigEndian.Uint32(b[:]), all()
+	i := sort.Search(len(nets), func(i int) bool { return nets[i].lo > v }) - 1
+	if i < 0 || v-nets[i].lo > 1<<(32-nets[i].bits)-1 {
+		return ""
+	}
+	return string(nets[i].code[:])
+}

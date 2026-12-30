@@ -20,7 +20,9 @@ import (
 	"github.com/AFK-in-RL/tsubasa/link"
 	"github.com/AFK-in-RL/tsubasa/news"
 	"github.com/AFK-in-RL/tsubasa/relay"
+	"github.com/AFK-in-RL/yamabiko/internal/approute"
 	"github.com/AFK-in-RL/yamabiko/internal/flows"
+	"github.com/AFK-in-RL/yamabiko/internal/names"
 )
 
 // liveClient is the tunnel the rest of yamabiko talks to: the clients that carry it, one for
@@ -73,7 +75,10 @@ type liveClient struct {
 	starting map[string]*liveStart // exit -> the client being brought up for it
 	old      []*liveRun            // no lane's any more, finishing their connections
 	refused  map[string]uint64     // lane -> packets refused while it was closed
-	changed  news.News             // when at changes or a start fails
+	first    time.Duration         // firstAnswer
+	among    map[string][]string   // lane -> the exits it is set to, where those are several (among.go)
+	choosing bool                  // the arbiter runs
+	changed  news.News             // the doorbell for when at changes or a start fails
 }
 
 // listed is the exits or the nodes of the configuration, in its order.
@@ -103,6 +108,7 @@ type made struct{ with, how string }
 
 // liveStart is a client being brought up for an exit some lane is set to.
 type liveStart struct {
+	since  time.Time
 	cancel context.CancelFunc
 	err    error // why the last try came to nothing
 	made   made
@@ -152,6 +158,7 @@ func newLiveClient(ctx context.Context, mux *tunMux, names []string, nodes bool,
 		at:       map[string]*liveRun{},
 		starting: map[string]*liveStart{},
 		refused:  map[string]uint64{},
+		first:    firstAnswer,
 	}
 	l.listed.Store(&listed{names, nodes})
 	l.linked.Store(new(map[netip.AddrPort][]string))
@@ -371,6 +378,7 @@ func (l *liveClient) MoveLane(lane, name string) (moveResult, error) {
 		return res, fmt.Errorf("could not reach %s (%v); %s", name, failed, still)
 	}
 	now := l.at[lane]
+	l.unspareLocked(lane) // it is the one that somebody chose
 	l.mu.Unlock()
 	if prev == now {
 		res.Already = true
@@ -391,20 +399,53 @@ func lanePrefix(lane string) string {
 	return fmt.Sprintf("lane %q: ", lane)
 }
 
+// beginBy has a run begin with the lanes of rs: each is set to a node whose client runs beside the active one,
+// and a rule that names it sends there what it is about. Without lanes the rules may still have networks to refuse.
+func (l *liveClient) beginBy(rs ruleSet, apps *appsRouter, desk *names.Desk) {
+	if desk != nil {
+		l.moved = func(string) { desk.DropAnswers() } // asked from the lane's old exit
+	}
+	l.setLanes(rs.lanes, rs.routing(apps, desk))
+	l.mux.Place(l.place)
+	for _, name := range laneNames(rs.lanes) {
+		if !rs.own[name] {
+			log.Printf("yamabiko: lane %q is set to %s", name, strings.Join(rs.lanes[name], ", "))
+		}
+	}
+}
+
 // setLanes makes the lanes those of the config, each set to its exit and
 // routed as routing says, and returns at once: a lane's client is brought up
 // beside the others, for as long as it takes. A lane that is new is closed
 // until then; one set to another exit stays where it was. The default lane is
 // not among them.
-func (l *liveClient) setLanes(lanes map[string]string, routing *laneRouting) {
+func (l *liveClient) setLanes(set map[string]laneExits, routing *laneRouting) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	if len(lanes) == 0 && routing.desk == nil {
+	lanes := map[string]string{} // with those that hold the spares
+	l.among = map[string][]string{}
+	for lane, exits := range set {
+		if lanes[lane] = exits[0]; len(exits) == 1 {
+			continue
+		}
+		if l.among[lane] = exits; slices.Contains(exits, l.want[lane]) {
+			lanes[lane] = l.want[lane]
+		}
+		for _, exit := range exits {
+			lanes[spare(lane, exit)] = exit
+		}
+	}
+	weighs := routing.weighs
+	if routing.desk == nil && routing.apps == nil && routing.alone == nil {
 		routing = nil // nothing to go by
 	}
 	l.routing.Store(routing)
+	if (len(l.among) > 0 || weighs) && !l.choosing {
+		l.choosing = true
+		go l.arbiter()
+	}
 	for lane, exit := range lanes {
-		if l.want[lane] != exit && !l.knows(exit) {
+		if l.want[lane] != exit && !l.knows(exit) && !isSpare(lane) {
 			log.Printf("yamabiko: lane %q is set to %q, which is no node of the config, nor one of the network that takes traffic out: it is closed, and its connections are refused, until it is set to one", lane, exit)
 		}
 	}
@@ -440,7 +481,7 @@ func (l *liveClient) reconcileLocked() {
 		}
 		if _, asSet := l.runningLocked(exit); !asSet && l.starting[exit] == nil && l.knows(exit) && l.build != nil {
 			ctx, cancel := context.WithCancel(l.ctx)
-			st := &liveStart{cancel: cancel, made: of}
+			st := &liveStart{since: time.Now(), cancel: cancel, made: of}
 			l.starting[exit] = st
 			go l.bringUp(ctx, exit, st)
 		}
@@ -511,11 +552,19 @@ func (l *liveClient) dropLocked() {
 	}
 }
 
-// exits says which exit each lane is set to (exitsOf).
+// exits says which exits each lane is set to (exitsOf).
 func (l *liveClient) exits() string {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	return exitsOf(l.want)
+	set := map[string]laneExits{}
+	for lane, exit := range l.want {
+		if among := l.among[lane]; among != nil {
+			set[lane] = among
+		} else if !isSpare(lane) {
+			set[lane] = laneExits{exit}
+		}
+	}
+	return exitsOf(set)
 }
 
 // runningLocked is a client that runs for an exit, whether a lane has it or it is finishing: the
@@ -601,6 +650,10 @@ func (l *liveClient) assignLocked(lane string, r *liveRun) {
 		l.mux.Activate(r.port)
 	}
 	switch {
+	case isSpare(lane):
+		l.releaseLocked(prev)
+		l.tell()
+		return
 	case prev == nil:
 		log.Printf("yamabiko: %son %q", lanePrefix(lane), r.name)
 	case prev.name == r.name:
@@ -764,6 +817,7 @@ func (l *liveClient) built(ctx context.Context, exit string, st *liveStart) erro
 
 // retire stops a client no lane has once its connections have gone quiet.
 func (l *liveClient) retire(r *liveRun) {
+	quiet, check := liveQuiet, liveRetireCheck
 	for deadline := time.Now().Add(liveMaxLinger); ; {
 		next, open := sessionNews.Next(), 0
 		if s, ok := r.t.(interface{ StreamsOpen() int }); ok {
@@ -776,7 +830,7 @@ func (l *liveClient) retire(r *liveRun) {
 		}
 		until := deadline
 		if open == 0 { // nothing is missing but time
-			next, until = nil, earlier(deadline, r.port.LastUse().Add(liveQuiet))
+			next, until = nil, earlier(deadline, r.port.LastUse().Add(quiet))
 		}
 		if left := time.Until(until); left > 0 {
 			l.mu.Unlock()
@@ -788,7 +842,7 @@ func (l *liveClient) retire(r *liveRun) {
 				select {
 				case <-l.ctx.Done():
 					return
-				case <-time.After(liveRetireCheck):
+				case <-time.After(check):
 				}
 			}
 			continue
@@ -844,36 +898,60 @@ func (l *liveClient) place(pkt []byte) (*tunPort, bool) {
 	if lane == defaultLane {
 		return nil, false
 	}
+	if lane == blockedLane {
+		l.mux.refuse(pkt)
+		if k, _, ok := approute.FlowOf(pkt); ok {
+			l.view.refused(k, routing.way(k, k.Dst.Addr()), routing.apps)
+		}
+		return nil, true
+	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	if r := l.at[lane]; r != nil {
 		return r.port, true
 	}
-	l.refused[lane]++
-	sessionNews.Tell()
+	if lane != approute.Ask && lane != approute.Wait { // what waits is lost, and sent again
+		l.refused[lane]++
+		sessionNews.Tell()
+	}
 	return nil, true
 }
 
-// laneTo is the lane of a connection to addr ("ip:port").
-func (l *liveClient) laneTo(addr string) string {
+// saidOf is where the rules have k go, whose far end is at to. What yamabiko itself opens is of no
+// program: the zero k.
+func (l *liveClient) saidOf(k flowKey, to netip.Addr) (w approute.Way) {
 	if routing := l.routing.Load(); routing != nil {
-		if ap, err := netip.ParseAddrPort(addr); err == nil {
-			return routing.ofAddr(ap.Addr().Unmap())
-		}
+		w = routing.way(k, to.Unmap())
 	}
-	return defaultLane
+	return w
 }
 
-// wayTo is where a connection to addr goes now.
-func (l *liveClient) wayTo(addr string) flows.Way {
-	lane := l.laneTo(addr)
+func (l *liveClient) laneOf(k flowKey, to netip.Addr) string { return laneOfWay(l.saidOf(k, to)) }
+
+// wayTo is where k goes now.
+func (l *liveClient) wayTo(k flowKey) flows.Way {
+	w := l.saidOf(k, k.Dst.Addr())
+	return l.shown(w, l.exitOf(laneOfWay(w)))
+}
+
+// exitOf is the exit that has a lane's new connections, or that it waits for.
+func (l *liveClient) exitOf(lane string) string {
 	l.mu.Lock()
 	r, exit := l.at[lane], l.want[lane]
 	l.mu.Unlock()
 	if r != nil {
 		exit = r.exit()
 	}
-	return flows.Way{Exit: exit, Lane: lane}
+	return exit
+}
+
+// shown is w, by exit, as somebody is to see it: the lane that is an exit's own is not one that anybody named.
+func (l *liveClient) shown(w approute.Way, exit string) flows.Way {
+	lane := laneOfWay(w)
+	if routing := l.routing.Load(); routing != nil && routing.own[lane] {
+		lane = defaultLane
+	}
+	return flows.Way{Exit: exit, Lane: lane, By: w.By, Line: w.Line}
 }
 
 // exit is the one r's session is with: with a list of exits one client has
@@ -950,11 +1028,11 @@ func (l *liveClient) Flows() []flowView {
 	}
 	l.mu.Unlock()
 	var carried []packets
-	l.mux.each(func(k muxFlow, e muxEntry) { carried = append(carried, packets{flow: k, entry: e}) })
+	l.mux.each(func(k flowKey, e muxEntry) { carried = append(carried, packets{flow: k, entry: e}) })
 	for i := range carried {
 		c := &carried[i]
 		if r := exits[c.entry.port]; r != nil {
-			c.way = flows.Way{Exit: r.exit(), Lane: l.laneTo(c.flow.dst.String())}
+			c.way = l.shown(l.saidOf(c.flow, c.flow.Dst.Addr()), r.exit())
 		}
 	}
 	return l.view.look(carried, l.ActiveName())
@@ -968,9 +1046,23 @@ func (l *liveClient) CutFlows(name string) int {
 	return l.view.cut(name)
 }
 
-// runTo is the client a connection to addr ("ip:port") goes by.
-func (l *liveClient) runTo(addr string) (*liveRun, error) {
-	lane := l.laneTo(addr)
+// beginAgain has the connections that moved are begin again, by the way that they have now: those
+// that this program opened are closed, and the datagrams that go as packets are placed anew. (A TCP
+// connection that goes so stays with the exit that has it.)
+func (l *liveClient) beginAgain(moved func(flowKey) bool) {
+	n := 0
+	if l.view != nil {
+		n = l.view.cutThose(moved)
+	}
+	l.mux.forget(func(k flowKey) bool { return k.UDP && moved(k) })
+	if n > 0 {
+		log.Printf("yamabiko: by the rules saved now %d of the connections under way go another way, and begin again", n)
+	}
+}
+
+// runTo is the client that k goes by, whose far end is at to.
+func (l *liveClient) runTo(k flowKey, to netip.Addr) (*liveRun, error) {
+	lane := l.laneOf(k, to)
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	if r := l.at[lane]; r != nil {
@@ -983,16 +1075,18 @@ func (l *liveClient) runTo(addr string) (*liveRun, error) {
 
 // laneView is one lane, for the control plane.
 type laneView struct {
-	Name        string  `json:"name"`
-	Exit        string  `json:"exit"`               // the exit it is set to
-	On          string  `json:"on,omitempty"`       // the exit that has its new connections; none: closed
-	Closed      bool    `json:"closed"`             // its connections are refused
-	RTTMS       int64   `json:"rtt_ms,omitempty"`   // that exit's round trip, as its session measures it
-	Loss        float64 `json:"loss"`               // and the loss its session sees (0 without FEC)
-	Connections int     `json:"connections"`        // carried by that exit's client, this lane's and others'
-	Refused     uint64  `json:"refused"`            // packets refused while it was closed
-	Problem     string  `json:"problem,omitempty"`  // why its exit's client is not up
-	Starting    bool    `json:"starting,omitempty"` // a client for the exit it is set to is being brought up
+	Name        string   `json:"name"`
+	Exit        string   `json:"exit"`               // the exit it is set to
+	Among       []string `json:"among,omitempty"`    // or the several, of which that is the nearest
+	Own         bool     `json:"own,omitempty"`      // it is this exit's own, which a rule names itself
+	On          string   `json:"on,omitempty"`       // the exit that has its new connections; none: closed
+	Closed      bool     `json:"closed"`             // its connections are refused
+	RTTMS       int64    `json:"rtt_ms,omitempty"`   // that exit's round trip, as its session measures it
+	Loss        float64  `json:"loss"`               // and the loss its session sees (0 without FEC)
+	Connections int      `json:"connections"`        // carried by that exit's client, this lane's and others'
+	Refused     uint64   `json:"refused"`            // packets refused while it was closed
+	Problem     string   `json:"problem,omitempty"`  // why its exit's client is not up
+	Starting    bool     `json:"starting,omitempty"` // a client for the exit it is set to is being brought up
 }
 
 // Lanes lists the lanes the config named, by name; none without [lanes].
@@ -1004,10 +1098,13 @@ func (l *liveClient) Lanes() []laneView {
 	l.mu.Lock()
 	rows := make([]row, 0, len(l.want))
 	for lane, exit := range l.want {
-		if lane == defaultLane {
+		if lane == defaultLane || isSpare(lane) {
 			continue
 		}
-		v := laneView{Name: lane, Exit: exit, Refused: l.refused[lane]}
+		v := laneView{Name: lane, Exit: exit, Among: l.among[lane], Refused: l.refused[lane]}
+		if routing := l.routing.Load(); routing != nil {
+			v.Own = routing.own[lane]
+		}
 		r := l.at[lane]
 		if r != nil {
 			v.On = r.name
@@ -1067,6 +1164,7 @@ func scoreOf(t any) *int {
 // Servers lists the clients that run for the lanes, each once: the one in
 // use first, then by name.
 func (l *liveClient) Servers() []serverView {
+	routing := l.routing.Load()
 	l.mu.Lock()
 	views := map[*liveRun]*serverView{}
 	for lane, r := range l.at {
@@ -1080,7 +1178,7 @@ func (l *liveClient) Servers() []serverView {
 		}
 		if lane == defaultLane {
 			v.InUse = true
-		} else {
+		} else if !isSpare(lane) && (routing == nil || !routing.own[lane]) {
 			v.Lanes = append(v.Lanes, lane)
 		}
 	}
@@ -1141,10 +1239,10 @@ func (l *liveClient) StreamsAvailable() bool {
 	return ok && so.StreamsAvailable()
 }
 
-// openerTo is the client that opens streams to addr; nil when its lane is
-// closed.
-func (l *liveClient) openerTo(addr netip.Addr) relay.Transport {
-	r, err := l.runTo(netip.AddrPortFrom(addr, 0).String())
+// openerTo is the client that opens streams for k, whose far end is at to; nil
+// when its lane is closed.
+func (l *liveClient) openerTo(k flowKey, to netip.Addr) relay.Transport {
+	r, err := l.runTo(k, to)
 	if err != nil {
 		return nil
 	}
@@ -1168,17 +1266,22 @@ func (l *liveClient) openerBy(lane string) relay.Transport {
 	return nil
 }
 
-// unreached says whether a connection to addr is the default lane's before that has had
+// unreached says whether k is the default lane's before that has had
 // its first client. (Another lane without one is closed, and refuses it.)
-func (l *liveClient) unreached(addr netip.Addr) bool {
-	lane := l.laneTo(netip.AddrPortFrom(addr, 0).String())
+func (l *liveClient) unreached(k flowKey) bool {
+	lane := l.laneOf(k, k.Dst.Addr())
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	return lane == defaultLane && l.at[lane] == nil
 }
 
+// OpenStream opens one that is of no program.
 func (l *liveClient) OpenStream(addr string) (net.Conn, error) {
-	r, err := l.runTo(addr)
+	at, err := netip.ParseAddrPort(addr)
+	if err != nil {
+		return nil, err
+	}
+	r, err := l.runTo(flowKey{}, at.Addr())
 	if err != nil {
 		return nil, err
 	}
@@ -1194,7 +1297,11 @@ func (l *liveClient) DatagramsAvailable() bool {
 }
 
 func (l *liveClient) OpenUDP(addr string) (relay.DatagramFlow, error) {
-	r, err := l.runTo(addr)
+	at, err := netip.ParseAddrPort(addr)
+	if err != nil {
+		return nil, err
+	}
+	r, err := l.runTo(flowKey{}, at.Addr())
 	if err != nil {
 		return nil, err
 	}

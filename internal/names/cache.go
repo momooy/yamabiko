@@ -202,18 +202,11 @@ func (d *Desk) fromCache(u datagram, q question, dec Decision, now time.Time) (s
 		dec.Asked = "cache"
 	}
 	_, _, _, _, addrs, _ := parseResponse(msg)
-	rules := d.rules.Load()
-	verdict, rule := rules.Match(q.Name)
-	lane := ""
-	if verdict != Proxy {
-		verdict = None // as RouteInbound learns a tunnel answer
-	} else {
-		lane = rule.Lane
-		dec.Lane = lane
+	verdict, rule := d.answeredInside(q.Name)
+	if verdict == Proxy {
+		dec.Lane = rule.Lane
 	}
-	changes := d.table.learn(now, q.Name, verdict, rules.direct > 0, addrs)
-	d.expireLocked(now.Add(d.table.hold))
-	d.table.place(now, lane, addrs)
+	changes := d.learnLocked(now, q.Name, verdict, rule, addrs)
 	d.noteLocked(now, q, dec, addrs, changes)
 	d.enqueue(changes, func() { _ = d.opt().ToApp(pkt) })
 	return true, forward

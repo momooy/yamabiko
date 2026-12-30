@@ -14,7 +14,6 @@ import (
 	"github.com/AFK-in-RL/tsubasa/crypto"
 	"github.com/AFK-in-RL/tsubasa/netcfg"
 	"github.com/AFK-in-RL/tsubasa/relay"
-	"github.com/AFK-in-RL/yamabiko/internal/names"
 )
 
 const maxYamabikoMTU = 65535
@@ -35,7 +34,7 @@ func validateYamabikoDoc(d *conf.Doc) error {
 		if !knownKeys[key] && !strings.HasPrefix(key, socksKeysTable) && !strings.HasPrefix(key, lanesTable) {
 			return fmt.Errorf("unknown config key %q", key)
 		}
-		if d.IsArray(key) && !arrayKeys[key] {
+		if d.IsArray(key) && !arrayKeys[key] && !strings.HasPrefix(key, lanesTable) {
 			return fmt.Errorf("config key %q must be a scalar", key)
 		}
 	}
@@ -90,7 +89,7 @@ func validateYamabikoDoc(d *conf.Doc) error {
 		}
 	}
 	for _, key := range []string{
-		"calibrate", "pmtu", "verbose", "reorder",
+		"calibrate", "pmtu", "verbose", "reorder", "renew-flows",
 		"fec.enabled", "fec.harq", "cc.enabled", "cc.compete", "obfs.enabled",
 		"route.china-direct", "apps.enabled", "names.enabled", "names.auto", "names.remember",
 		"streams.tcp", "streams.udp", "streams.http3", "let-in", "gateway.enabled",
@@ -215,33 +214,17 @@ func validateYamabikoDoc(d *conf.Doc) error {
 	if d.Bool("gateway.enabled", false) && proxyListen(d) != "" && d.Str("mode", "") == "" {
 		return fmt.Errorf("gateway.enabled needs the network adapter (tun-addr), not socks-listen")
 	}
-	lanes, err := validateLanes(d)
-	if err != nil {
+	if err := validateLanes(d); err != nil {
 		return err
 	}
-	addrRules, nameRuleLines := splitRules(d.Strs("route.rules"))
-	_, addrRules, err = splitLaneRules(addrRules, lanes) // those that name a lane are the lanes'
-	if err != nil {
+	if _, err := readRules(d, "", false); err != nil {
 		return err
-	}
-	p, err := appPolicy(d, addrRules)
-	if err != nil {
-		return err
-	}
-	for _, line := range nameRuleLines {
-		if err := names.CheckRule(line, laneNames(lanes)...); err != nil {
-			return fmt.Errorf("route rule: %w", err)
-		}
 	}
 	if _, err := parseNamesConfig(d); err != nil {
 		return err
 	}
-	if !p.Empty() || d.Has("apps.smart-dns") {
-		if _, err := parseIPv4ConfigAddr("apps.smart-dns", d.Str("apps.smart-dns", "1.1.1.1"), "1.1.1.1"); err != nil {
-			return err
-		}
-	}
-	return nil
+	_, err = proxyResolver(d)
+	return err
 }
 
 func usableIPv4Host(pfx netip.Prefix) bool {

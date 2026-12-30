@@ -18,7 +18,7 @@ import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:material_ui/material_ui.dart';
-import 'package:flutter/foundation.dart' show listEquals;
+import 'package:flutter/foundation.dart' show kReleaseMode, listEquals;
 import 'package:flutter/services.dart' show SystemUiOverlayStyle, rootBundle;
 import 'package:http/http.dart' as http;
 import 'package:http/io_client.dart';
@@ -27,7 +27,9 @@ import 'package:tray_manager/tray_manager.dart';
 import 'package:window_manager/window_manager.dart';
 
 import 'afar.dart';
+import 'asks.dart';
 import 'core.dart';
+import 'desktop.dart';
 import 'devicespage.dart';
 import 'editing.dart';
 import 'firststart.dart';
@@ -40,8 +42,11 @@ import 'logs.dart';
 import 'machines.dart';
 import 'machinespage.dart';
 import 'namespage.dart';
+import 'notice.dart';
 import 'phone.dart';
 import 'rail.dart';
+import 'rules.dart' show fault, ruleAndWhy;
+import 'ruletable.dart';
 import 'serverpage.dart';
 import 'settingspage.dart';
 import 'theme.dart';
@@ -108,19 +113,21 @@ Future<void> main() async {
       try {
         // No title bar of the system's: the bar across the top of the panel
         // moves the window and has its buttons (windowbar.dart). A Mac's
-        // window is made so.
+        // window is made so, and the one on Linux.
         if (Platform.isMacOS) {
           _lights.value = !await windowManager.isFullScreen();
-        } else {
+        } else if (Platform.isWindows) {
           await windowManager.setTitleBarStyle(TitleBarStyle.hidden);
         }
         _windowMaximized.value = await windowManager.isMaximized();
         appWindow = _realWindow();
       } catch (_) {/* the system's title bar stays */}
       try {
+        final exe = Platform.resolvedExecutable;
         launchAtStartup.setup(
-            appName: 'yamabiko', appPath: Platform.resolvedExecutable);
-      } catch (_) {/* startup integration is optional */}
+            appName: 'yamabiko', appPath: Platform.isLinux ? quoted(exe) : exe);
+        if (Platform.isLinux && kReleaseMode) await introduce(exe);
+      } catch (_) {/* the desktop does without */}
       if (await _setupTray()) {
         await windowManager
             .setPreventClose(true); // close button -> hide to tray
@@ -139,15 +146,23 @@ Future<void> main() async {
 // _setupTray installs the system-tray icon + menu (Show / Run at startup / Quit).
 Future<bool> _setupTray() async {
   try {
-    // A Mac's menu bar takes a picture, not an icon file.
-    await trayManager
-        .setIcon(Platform.isMacOS ? 'assets/mark.png' : 'assets/tray.ico');
-    await trayManager.setToolTip('yamabiko');
+    await _trayAsks(0);
     await rebuildTrayMenu();
     return true;
   } catch (_) {
     return false;
   }
+}
+
+/// The tray's icon, a doorbell: by it is seen that [n] questions are open.
+Future<void> _trayAsks(int n) async {
+  // A Mac's menu bar takes a picture, not an icon file, and a text beside it.
+  await trayManager.setIcon(Platform.isMacOS
+      ? 'assets/mark.png'
+      : 'assets/${n > 0 ? 'tray-ask' : 'tray'}.${Platform.isLinux ? 'png' : 'ico'}');
+  if (Platform.isMacOS) await trayManager.setTitle(n > 0 ? '$n' : '');
+  await trayManager.setToolTip(
+      ['yamabiko', if (n > 0) '${tr('Waiting for an answer')} $n'].join(' · '));
 }
 
 Future<void> rebuildTrayMenu() async {
@@ -428,6 +443,22 @@ class Api {
   Future<FlowPage> flows([String? since]) async =>
       FlowPage.fromJson(await _news('/flows', since));
 
+  /// What is asked about before it may connect, and what was said (GET /asks).
+  Future<AskReport> asks([String? since]) async =>
+      AskReport.fromJson(await _news('/asks', since));
+
+  /// Says of [wish] what holds from now on; what waits for it goes on.
+  Future<void> say(Wish wish, Say say) async {
+    final r = await _client
+        .post(Uri.parse('$base/asks').replace(queryParameters: {
+          'who': wish.who,
+          'what': wish.what,
+          'say': say.name
+        }))
+        .within(const Duration(seconds: 5));
+    if (r.statusCode != 204) throw 'HTTP ${r.statusCode} ${r.body}'.trim();
+  }
+
   /// Closes the connections to [name] and to what is under it, so that who had
   /// them opens others.
   Future<void> cutFlows(String name) async {
@@ -471,17 +502,21 @@ class Api {
   Future<NamesReport> names([String? since]) async =>
       NamesReport.fromJson(await _news('/names', since));
 
-  /// Which way a name would go, asking nobody (GET /names/try).
-  Future<(String, String)> tryName(String name) async {
-    final r = await _client
-        .get(
-            Uri.parse('$base/names/try?name=${Uri.encodeQueryComponent(name)}'))
-        .within(const Duration(seconds: 5));
-    if (r.statusCode != 200) {
-      throw r.body.trim().isEmpty ? 'HTTP ${r.statusCode}' : r.body.trim();
-    }
-    final j = jsonDecode(r.body) as Map<String, dynamic>;
-    return ('${j['verdict'] ?? ''}', '${j['by'] ?? ''}');
+  /// Where the connection that [trial] says would go, asking nobody: by the
+  /// rules of the configuration [f] that is not saved yet, or by those in
+  /// force. A configuration that yamabiko cannot have is [Refused].
+  Future<Tried> tryRoute(Map<String, String> trial,
+      [Map<String, dynamic>? f]) async {
+    final at = Uri.parse('$base/route/try').replace(queryParameters: trial);
+    final r = await (f == null
+            ? _client.get(at)
+            : _client.post(at,
+                headers: {'Content-Type': 'application/json'},
+                body: jsonEncode(f)))
+        .within(const Duration(seconds: 15));
+    if (r.statusCode == 400) throw Refused(r.body.trim());
+    if (r.statusCode != 200) throw 'HTTP ${r.statusCode} ${r.body}';
+    return Tried.fromJson(jsonDecode(r.body) as Map<String, dynamic>);
   }
 
   /// The lines yamabiko logged after the one numbered [after],
@@ -623,6 +658,16 @@ class Status {
   /// session's paths. A core that reports none has the one in use and
   /// [tracks].
   final List<ServerRun> servers;
+
+  /// The rules that failed as they were asked, and why.
+  final Map<String, String> failed;
+
+  /// What is wrong with the rules as they are now, while those before hold: a
+  /// script of theirs that was changed.
+  final String wrong;
+
+  /// How many questions there are; null: no rule asks any.
+  final int? asked;
   Status(this.active, this.exits, this.stats, this.hops,
       [this.tracks = const [],
       this.finishing = const {},
@@ -634,7 +679,10 @@ class Status {
       this.withSystem,
       int? score,
       this.since,
-      this.settings])
+      this.settings,
+      this.failed = const {},
+      this.asked,
+      this.wrong = ''])
       : servers = servers ??
             [
               if (tracks.isNotEmpty)
@@ -705,6 +753,13 @@ class Status {
           ),
         _ => null,
       },
+      {
+        for (final MapEntry(:key, :value)
+            in ((j['rules_failed'] as Map?) ?? const {}).entries)
+          '$key': '$value'
+      },
+      (j['asked'] as num?)?.toInt(),
+      '${j['rules_wrong'] ?? ''}',
     );
   }
 }
@@ -767,7 +822,7 @@ class HomeShell extends StatefulWidget {
 }
 
 /// The pages, in the order of their tabs.
-enum _Tab { service, machines, apps, names, flows, logs, devices, settings }
+enum _Tab { service, machines, names, flows, logs, devices, settings }
 
 class _HomeShellState extends State<HomeShell>
     with TrayListener, WindowListener, Follow {
@@ -779,15 +834,21 @@ class _HomeShellState extends State<HomeShell>
   (String, bool)? _line;
 
   String? _link; // of a server that the application was opened by
+  SettingsSection? _section; // that the settings are opened at
+
+  /// What a program may not connect to before it is answered.
+  late final _asks = Asks(
+      read: (since) => _api.asks(since),
+      tell: (wish, say) => _api.say(wish, say),
+      now: widget.now);
+
+  Caller? _caller; // while the window is not in front
 
   /// It is this phone's own yamabiko.
   late final bool _phone = onPhone && widget.afar == null;
 
   /// The pages whose changes wait for a save.
-  final _editing = {
-    for (final t in [_Tab.apps, _Tab.names, _Tab.settings])
-      t: GlobalKey<Editing>()
-  };
+  final _editing = {_Tab.settings: GlobalKey<Editing>()};
   // The machines' page has been opened: it stays, with the machine it shows.
   bool _machinesToo = false;
   Status? _status;
@@ -906,6 +967,7 @@ class _HomeShellState extends State<HomeShell>
     _checked = const [];
     _checkedOf = const {};
     _checkedAt = null;
+    _asksToo();
   }
 
   /// Starts yamabiko and gives it a few seconds to come up before saying so.
@@ -1003,6 +1065,13 @@ class _HomeShellState extends State<HomeShell>
     if (_desktopReady) {
       trayManager.addListener(this);
       windowManager.addListener(this);
+      if (widget.afar == null) {
+        _caller =
+            Caller(_asks, open: _show, waiting: (n) => _trayAsks(n).ignore());
+        windowManager
+            .isFocused()
+            .then((front) => _caller?.front = front, onError: (_) => false);
+      }
     }
     if (_phone) {
       vpn.addListener(_vpnNow);
@@ -1075,10 +1144,12 @@ class _HomeShellState extends State<HomeShell>
       trayManager.removeListener(this);
       windowManager.removeListener(this);
     }
+    _caller?.dispose();
     if (_phone) {
       vpn.removeListener(_vpnNow);
       opened.removeListener(_openedNow);
     }
+    _asks.dispose();
     if (widget.api == null) _api.close();
     super.dispose();
   }
@@ -1097,15 +1168,27 @@ class _HomeShellState extends State<HomeShell>
   void onWindowLeaveFullScreen() => _lights.value = true;
 
   @override
+  void onWindowFocus() => _caller?.front = true;
+
+  @override
+  void onWindowBlur() => _caller?.front = false;
+
+  Future<void> _show() async {
+    await windowManager.show();
+    await windowManager.focus();
+  }
+
+  /// It goes on in the tray. Where there is none it ends, unless something may
+  /// be asked: another start of it brings it back then (linux/runner/main.cc).
+  @override
   void onWindowClose() async {
-    await windowManager.hide(); // minimise to tray instead of quitting
+    await (_asks.on || await trayShown()
+        ? windowManager.hide()
+        : windowManager.destroy());
   }
 
   @override
-  void onTrayIconMouseDown() {
-    windowManager.show();
-    windowManager.focus();
-  }
+  void onTrayIconMouseDown() => _show();
 
   @override
   void onTrayIconRightMouseDown() {
@@ -1116,8 +1199,7 @@ class _HomeShellState extends State<HomeShell>
   void onTrayMenuItemClick(MenuItem item) async {
     switch (item.key) {
       case 'show':
-        await windowManager.show();
-        await windowManager.focus();
+        await _show();
         break;
       case 'startup':
         try {
@@ -1234,6 +1316,18 @@ class _HomeShellState extends State<HomeShell>
     _polledAt = now;
     _status = s;
     _atRest = null;
+    _asksToo();
+  }
+
+  /// Follows what is asked, if anything is. A program of this computer waits
+  /// whether or not the window is seen.
+  void _asksToo() => _asks.on = _status?.asked != null &&
+      (TickerMode.valuesOf(context).enabled || !_phone && widget.afar == null);
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    _asksToo();
   }
 
   Future<void> _switchTo(String name) async {
@@ -1412,6 +1506,11 @@ class _HomeShellState extends State<HomeShell>
 
   bool get _readOnly => _status == null && !(_launcher?.writes ?? false);
 
+  void _toRules() => setState(() {
+        _section = SettingsSection.routing;
+        _at = _Tab.settings;
+      });
+
   Widget _page(_Tab i) => switch (i) {
         _ when _status == null && (_launcher?.first ?? false) => FirstStart(
             canStartWithSystem: _launcher!.canBeService,
@@ -1431,6 +1530,7 @@ class _HomeShellState extends State<HomeShell>
             }),
         // What these show is in the VPN.
         _Tab.machines ||
+        _Tab.names ||
         _Tab.flows ||
         _Tab.logs when _phone && _status == null =>
           AtRest(starting: _starting, onStart: _startCore),
@@ -1484,14 +1584,11 @@ class _HomeShellState extends State<HomeShell>
                 findLauncher: false,
                 afar: m,
                 onBack: back)),
-        _Tab.apps => AppsView(
-            key: _editing[i], api: _api, readOnly: _readOnly, onSaved: _saved),
         _Tab.names => NamesView(
-            key: _editing[i],
             readOnly: _readOnly,
             atRest: _status == null,
             report: _api.names,
-            tryName: _api.tryName,
+            onRules: _toRules,
             getFields: _api.getFields,
             saveFields: _api.saveFields,
             onSaved: _saved),
@@ -1499,9 +1596,9 @@ class _HomeShellState extends State<HomeShell>
             read: _api.flows,
             cut: _api.cutFlows,
             sorted: () async => (await _api.names()).enabled,
-            tryName: _api.tryName,
             getFields: _api.getFields,
-            saveFields: _api.saveFields),
+            saveFields: _api.saveFields,
+            asks: _status?.asked == null ? null : _asks),
         _Tab.logs => LogsView(read: _api.logs, onDisk: _launcher?.lastLines),
         _Tab.devices => DevicesView(
             load: _api.socksKeys,
@@ -1512,6 +1609,14 @@ class _HomeShellState extends State<HomeShell>
             key: _editing[i],
             api: _api,
             readOnly: _readOnly,
+            section: _section,
+            onSection: () => _section = null,
+            exits: _status?.exits ?? const Exits(),
+            failed: {
+              ...?_status?.failed,
+              if (_status case Status(:final wrong) when wrong.isNotEmpty)
+                fault(wrong).$1: wrong
+            },
             link: _link,
             onTaken: () => setState(() => _link = null),
             onLog: _phone && context.narrow
@@ -1539,7 +1644,6 @@ class _HomeShellState extends State<HomeShell>
       _Tab.service: (Icons.train_outlined, tr('Service')),
       if (widget.afar == null)
         _Tab.machines: (Icons.hub_outlined, tr('Machines')),
-      _Tab.apps: (Icons.alt_route, tr('Apps')),
       _Tab.names: (Icons.dns_outlined, tr('Names')),
       _Tab.flows: (Icons.lan_outlined, tr('Connections')),
       _Tab.logs: (Icons.receipt_long_outlined, tr('Log')),
@@ -1548,9 +1652,7 @@ class _HomeShellState extends State<HomeShell>
     };
     final narrow = _phone && context.narrow;
     if (_phone) {
-      tabs
-        ..remove(_Tab.apps) // the system does not say whose a connection is
-        ..remove(_Tab.devices);
+      tabs.remove(_Tab.devices);
       if (narrow) tabs.remove(_Tab.logs); // the settings lead there
     }
     void to(_Tab t) => setState(() {
@@ -1562,6 +1664,7 @@ class _HomeShellState extends State<HomeShell>
         ? const <String>[]
         : settings.restart;
     final pages = [
+      AskBoard(_asks),
       if (widget.afar == null && !_phone)
         UpdateNotice(
             api: _api,
@@ -1605,6 +1708,14 @@ class _HomeShellState extends State<HomeShell>
                 {'why': settings.problem}),
             onRestart: null,
             onDismiss: () => setState(() => _heard = settings.problem)),
+      if (connected && _status!.wrong.isNotEmpty)
+        RestartNotice(
+            says: tr(
+                'The rules as they are now cannot be used, and those before hold: {why}',
+                {'why': ruleAndWhy(_status!.wrong)}),
+            does: tr('Rules'),
+            icon: Icons.rule,
+            onRestart: _toRules),
       if (connected &&
           _beside.isNotEmpty &&
           _status!.withSystem != null &&
@@ -2237,9 +2348,10 @@ class DashboardView extends StatelessWidget {
           secured: s.secured,
           finishing: s.finishing,
         ),
-        if (s.lanes.isNotEmpty) ...[
+        if (s.lanes.where((l) => !l.own).toList() case final lanes
+            when lanes.isNotEmpty) ...[
           BarHeading(tr('Lanes')),
-          LaneBoard(s.lanes,
+          LaneBoard(lanes,
               exits: s.exits, busy: laneBusy, onSet: onLane, onRoute: route),
         ],
         if (s.timetabled) ...[
@@ -2409,467 +2521,4 @@ class DashboardView extends StatelessWidget {
 
   static String _clock(DateTime t) =>
       '${t.hour.toString().padLeft(2, '0')}:${t.minute.toString().padLeft(2, '0')}';
-}
-
-// ---------------------------------------------------------------------------
-// Per-app routing — 3-column drag board (model B)
-// ---------------------------------------------------------------------------
-
-/// Asks for an application: one of those with a connection just now, picked, or
-/// any by the name of its program.
-class _AddApp extends StatefulWidget {
-  final Future<List<String>> running;
-  const _AddApp({required this.running});
-  @override
-  State<_AddApp> createState() => _AddAppState();
-}
-
-class _AddAppState extends State<_AddApp> {
-  final _name = TextEditingController();
-
-  @override
-  void dispose() {
-    _name.dispose();
-    super.dispose();
-  }
-
-  void _take(String name) => Navigator.pop(context, name.trim());
-
-  @override
-  Widget build(BuildContext context) => AlertDialog(
-        title: Text(tr('Add application')),
-        content: SizedBox(
-          width: 460,
-          child: Column(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Field(
-                    controller: _name,
-                    autofocus: true,
-                    onFieldSubmitted: _take,
-                    decoration: InputDecoration(
-                        hintText: tr('executable, e.g. cs2.exe'))),
-                FutureBuilder(
-                    future: widget.running,
-                    builder: (context, now) => (now.data ?? const []).isEmpty
-                        ? const SizedBox.shrink()
-                        : Flexible(
-                            child: SingleChildScrollView(
-                              padding: const EdgeInsets.only(top: 16),
-                              child: Column(
-                                  crossAxisAlignment: CrossAxisAlignment.start,
-                                  children: [
-                                    Text(tr('Connected now'),
-                                        style: TextStyle(
-                                            fontSize: 12,
-                                            color: context.inkSoft)),
-                                    const SizedBox(height: 8),
-                                    Wrap(spacing: 6, runSpacing: 6, children: [
-                                      for (final app in now.data!)
-                                        ActionChip(
-                                            label: Text(app),
-                                            onPressed: () => _take(app)),
-                                    ]),
-                                  ]),
-                            ),
-                          )),
-              ]),
-        ),
-        actions: [
-          TextButton(
-              onPressed: () => Navigator.pop(context),
-              child: Text(tr('Cancel'))),
-          FilledButton(
-              onPressed: () => _take(_name.text), child: Text(tr('Add'))),
-        ],
-      );
-}
-
-class AppsView extends StatefulWidget {
-  final Api api;
-
-  /// Called when the board was written to the configuration.
-  final VoidCallback? onSaved;
-  final bool readOnly;
-  const AppsView(
-      {super.key, required this.api, this.readOnly = false, this.onSaved});
-  @override
-  State<AppsView> createState() => _AppsViewState();
-}
-
-class _AppsViewState extends State<AppsView> with Editing {
-  Map<String, dynamic> _f = {}; // the configuration, as it was read
-  String _asRead = ''; // and what the page said of it
-  final List<String> _direct = [], _smart = [], _proxy = [];
-  bool _enabled = false;
-  final TextEditingController _dns = TextEditingController(text: '1.1.1.1');
-  bool _loading = true, _saving = false;
-  String? _note;
-  bool _noteOk = true;
-
-  @override
-  void initState() {
-    super.initState();
-    _asRead = jsonEncode(_compose());
-    _load();
-  }
-
-  @override
-  void dispose() {
-    _dns.dispose();
-    super.dispose();
-  }
-
-  @override
-  void didUpdateWidget(AppsView old) {
-    super.didUpdateWidget(old);
-    if (old.readOnly && !widget.readOnly && !edited) _load();
-  }
-
-  List<String> _strs(dynamic v) =>
-      ((v as List?) ?? const []).map((e) => e.toString()).toList();
-
-  Future<void> _load() async {
-    if (!mounted) return;
-    setState(() => _loading = true);
-    try {
-      final f = await widget.api.getFields();
-      if (!mounted) return;
-      _f = f;
-      _direct
-        ..clear()
-        ..addAll(_strs(f['apps_direct']));
-      _smart
-        ..clear()
-        ..addAll(_strs(f['apps_smart']));
-      _proxy
-        ..clear()
-        ..addAll(_strs(f['apps_proxy']));
-      _enabled = (f['apps_enabled'] as bool?) ?? false;
-      _dns.text = (f['apps_smart_dns'] as String?)?.trim().isNotEmpty == true
-          ? (f['apps_smart_dns'] as String).trim()
-          : '1.1.1.1';
-      _asRead = jsonEncode(_compose());
-      setState(() {
-        _loading = false;
-        _note = null;
-      });
-    } catch (e) {
-      if (!mounted) return;
-      setState(() {
-        _loading = false;
-        _note = tr('load failed: {error}', {'error': e});
-        _noteOk = false;
-      });
-    }
-  }
-
-  Map<String, dynamic> _compose() => {
-        ..._f,
-        'apps_enabled': _enabled,
-        'apps_smart_dns':
-            _dns.text.trim().isEmpty ? '1.1.1.1' : _dns.text.trim(),
-        'apps_direct': [..._direct],
-        'apps_smart': [..._smart],
-        'apps_proxy': [..._proxy],
-      };
-
-  @override
-  bool get edited => !_loading && jsonEncode(_compose()) != _asRead;
-
-  void _move(String app, List<String> target) {
-    setState(() {
-      _direct.remove(app);
-      _smart.remove(app);
-      _proxy.remove(app);
-      if (!target.contains(app)) target.add(app);
-    });
-  }
-
-  void _removeApp(String app) {
-    setState(() {
-      _direct.remove(app);
-      _smart.remove(app);
-      _proxy.remove(app);
-    });
-  }
-
-  Future<void> _addDialog() async {
-    final name = await showDialog<String>(
-        context: context,
-        builder: (_) => _AddApp(
-            running: widget.api.connections().then(
-                (all) => ({for (final c in all) '${(c as Map)['app'] ?? ''}'}
-                      ..removeAll(['', ..._direct, ..._smart, ..._proxy]))
-                    .toList()
-                  ..sort(),
-                onError: (_) => <String>[])));
-    if (!mounted || name == null || name.isEmpty) return;
-    if (![..._direct, ..._smart, ..._proxy].contains(name)) {
-      setState(() => _direct.add(name));
-    }
-  }
-
-  Future<void> _save() async {
-    setState(() => _saving = true);
-    try {
-      final out = _compose();
-      final note = await widget.api.saveFields(
-          withChanges(await widget.api.getFields(), read: _f, edited: out),
-          anew: true);
-      _f = out;
-      _asRead = jsonEncode(out);
-      if (!widget.api.afar) widget.onSaved?.call();
-      if (!mounted) return;
-      setState(() {
-        _note = saidOfSave(note);
-        _noteOk = true;
-      });
-    } catch (e) {
-      if (!mounted) return;
-      setState(() {
-        _note = '$e';
-        _noteOk = false;
-      });
-    } finally {
-      if (mounted) setState(() => _saving = false);
-    }
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    if (_loading) return const Center(child: CircularProgressIndicator());
-    final save = _saving || widget.readOnly ? null : _save;
-    final add = widget.readOnly ? null : _addDialog, narrow = context.narrow;
-    final columns = [
-      _column(tr('Direct'), tr('bypass tunnel'), _direct, context.inkSoft),
-      _column(tr('Smart'), tr('overseas DNS + tunnel'), _smart, context.late),
-      _column(tr('Proxy'), tr('fully tunnelled'), _proxy, context.lineColor),
-    ];
-    final about = Text(
-        tr('Smart apps resolve via this overseas resolver (foreign '
-            'IPs). Direct apps bypass the tunnel, straight out the '
-            'physical NIC.'),
-        style: TextStyle(fontSize: 11, color: context.inkSoft));
-    final on = Row(mainAxisSize: MainAxisSize.min, children: [
-      Switch(
-          value: _enabled,
-          onChanged:
-              widget.readOnly ? null : (v) => setState(() => _enabled = v)),
-      const SizedBox(width: 4),
-      Text(_enabled ? tr('Per-app routing ON') : tr('Per-app routing OFF'),
-          style: const TextStyle(fontSize: 13)),
-    ]);
-    final dns = Row(mainAxisSize: MainAxisSize.min, children: [
-      Text(tr('Smart DNS'),
-          style: TextStyle(fontSize: 12, color: context.inkSoft)),
-      const SizedBox(width: 8),
-      SizedBox(
-        width: 150,
-        child: Field(
-          controller: _dns,
-          readOnly: widget.readOnly,
-          decoration: const InputDecoration(isDense: true, hintText: '1.1.1.1'),
-        ),
-      ),
-    ]);
-    final set = [
-      if (narrow) ...[
-        on,
-        const SizedBox(height: 6),
-        dns,
-        const SizedBox(height: 6),
-        about
-      ] else
-        Row(children: [
-          on,
-          const SizedBox(width: 24),
-          dns,
-          const SizedBox(width: 12),
-          Expanded(child: about),
-        ]),
-      const SizedBox(height: 12),
-    ];
-    return Keys(
-      save: save,
-      child: Padding(
-        padding: EdgeInsets.fromLTRB(context.side, 18, context.side, 16),
-        child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-          Row(children: [
-            Expanded(
-              child: Text(tr('Routing by application'),
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: TextStyle(
-                      fontSize: 15,
-                      fontWeight: FontWeight.w700,
-                      color: context.ink)),
-            ),
-            if (narrow) ...[
-              IconButton(
-                  tooltip: tr('Reload'),
-                  onPressed: _load,
-                  icon: const Icon(Icons.refresh, size: 20)),
-              IconButton(
-                  tooltip: tr('Add app'),
-                  onPressed: add,
-                  icon: const Icon(Icons.add, size: 20)),
-            ] else ...[
-              TextButton.icon(
-                  onPressed: _load,
-                  icon: const Icon(Icons.refresh, size: 18),
-                  label: Text(tr('Reload'))),
-              const SizedBox(width: 8),
-              OutlinedButton.icon(
-                  onPressed: add,
-                  icon: const Icon(Icons.add, size: 18),
-                  label: Text(tr('Add app'))),
-            ],
-            const SizedBox(width: 8),
-            FilledButton.icon(
-              onPressed: save,
-              icon: _saving
-                  ? const SizedBox(
-                      width: 16,
-                      height: 16,
-                      child: CircularProgressIndicator(strokeWidth: 2))
-                  : const Icon(Icons.save, size: 18),
-              label: Text(tr('Save')),
-            ),
-          ]),
-          const SizedBox(height: 6),
-          if (narrow)
-            Expanded(
-                child: ListView(children: [
-              ...set,
-              for (final c in columns)
-                Padding(padding: const EdgeInsets.only(bottom: 12), child: c),
-            ]))
-          else ...[
-            Text(
-                tr('Drag apps between columns. Direct = bypass tunnel · Smart = '
-                    'overseas DNS + tunnel · Proxy = fully tunnelled.'),
-                style: TextStyle(fontSize: 12, color: context.inkSoft)),
-            const SizedBox(height: 10),
-            ...set,
-            Expanded(
-              child: Row(
-                  crossAxisAlignment: CrossAxisAlignment.stretch,
-                  children: [
-                    for (final (i, c) in columns.indexed) ...[
-                      if (i > 0) const SizedBox(width: 12),
-                      Expanded(child: c),
-                    ]
-                  ]),
-            ),
-          ],
-          if (_note != null) ...[
-            const SizedBox(height: 10),
-            Row(children: [
-              Icon(_noteOk ? Icons.check_circle : Icons.error,
-                  size: 16, color: _noteOk ? context.running : context.stopped),
-              const SizedBox(width: 6),
-              Expanded(
-                  child: Text(_note!,
-                      style: TextStyle(
-                          fontSize: 12,
-                          color: _noteOk ? context.inkSoft : context.stopped))),
-            ]),
-          ],
-        ]),
-      ),
-    );
-  }
-
-  Widget _column(String title, String sub, List<String> list, Color accent) {
-    return DragTarget<String>(
-      onAcceptWithDetails: (d) => _move(d.data, list),
-      builder: (ctx, cand, rej) {
-        final hot = cand.isNotEmpty;
-        return Card(
-          color: hot
-              ? Color.alphaBlend(accent.withValues(alpha: 0.14), context.board)
-              : null,
-          child:
-              Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-            Padding(
-              padding: const EdgeInsets.fromLTRB(14, 12, 14, 2),
-              child: Row(children: [
-                Container(
-                    width: 4,
-                    height: 16,
-                    decoration: BoxDecoration(
-                        color: accent, borderRadius: BorderRadius.circular(2))),
-                const SizedBox(width: 8),
-                Text(title,
-                    style: const TextStyle(fontWeight: FontWeight.w700)),
-                const SizedBox(width: 8),
-                Text('${list.length}',
-                    style: TextStyle(fontSize: 12, color: context.inkSoft)),
-              ]),
-            ),
-            Padding(
-              padding: const EdgeInsets.fromLTRB(14, 0, 14, 4),
-              child: Text(sub,
-                  style: TextStyle(fontSize: 11, color: context.inkSoft)),
-            ),
-            const Divider(height: 1),
-            if (context.narrow)
-              Padding(
-                padding: const EdgeInsets.all(12),
-                child: Wrap(spacing: 8, runSpacing: 8, children: [
-                  for (final app in list)
-                    PopupMenuButton<List<String>>(
-                        key: ValueKey('move:$app'),
-                        enabled: !widget.readOnly,
-                        onSelected: (to) => _move(app, to),
-                        itemBuilder: (_) => [
-                              for (final (to, word) in [
-                                (_direct, tr('Direct')),
-                                (_smart, tr('Smart')),
-                                (_proxy, tr('Proxy'))
-                              ])
-                                PopupMenuItem(value: to, child: Text(word))
-                            ],
-                        child: _staticChip(app)),
-                ]),
-              )
-            else
-              Expanded(
-                child: SingleChildScrollView(
-                  padding: const EdgeInsets.all(12),
-                  child: list.isEmpty
-                      ? Padding(
-                          padding: const EdgeInsets.only(top: 24),
-                          child: Text(tr('drop apps here'),
-                              style: TextStyle(
-                                  fontSize: 12, color: context.inkFaint)))
-                      : Wrap(
-                          spacing: 8,
-                          runSpacing: 8,
-                          children: list.map(_chip).toList()),
-                ),
-              ),
-          ]),
-        );
-      },
-    );
-  }
-
-  Widget _chip(String app) => widget.readOnly
-      ? _staticChip(app)
-      : Draggable<String>(
-          data: app,
-          feedback: Material(
-              color: Colors.transparent, child: Chip(label: Text(app))),
-          childWhenDragging: Opacity(opacity: 0.3, child: _staticChip(app)),
-          child: _staticChip(app),
-        );
-
-  Widget _staticChip(String app) => Chip(
-        label: Text(app),
-        onDeleted: widget.readOnly ? null : () => _removeApp(app),
-        visualDensity: VisualDensity.compact,
-      );
 }

@@ -11,6 +11,7 @@ import (
 	"net/netip"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/AFK-in-RL/tsubasa/conf"
@@ -30,7 +31,7 @@ import (
 //	[gateway]
 //	enabled = true
 //	lan = ["192.168.1.0/24"]  # by default the private networks this machine is on
-func setupLANGateway(doc *conf.Doc, tunName, tunAddr string, desk *names.Desk, out func() (iface, gateway string)) (func(), error) {
+func setupLANGateway(doc *conf.Doc, tunName, tunAddr string, desk *names.Desk, apps *appsRouter, out func() (iface, gateway string)) (func(), error) {
 	given, err := prefixList(doc, "gateway.lan")
 	if err != nil {
 		return nil, err
@@ -44,11 +45,24 @@ func setupLANGateway(doc *conf.Doc, tunName, tunAddr string, desk *names.Desk, o
 	var seen string  // what of this machine it goes by
 	var was []string // the networks it was last made for, and the way out
 	undo := func() {}
+	var leading sync.Mutex
+	unlead := func() {}
+	lead := func() {
+		leading.Lock()
+		defer leading.Unlock()
+		var err error
+		led := apps.inForce().led
+		if unlead, err = netcfg.LeadIn(tunName, led); err != nil {
+			log.Printf("yamabiko: gateway: rules about %v do not hold for what goes direct: %v", led, err)
+		} else if len(led) > 0 {
+			log.Printf("yamabiko: gateway: all that %v send comes in, for rules may refuse it", led)
+		}
+	}
 	set := func() error {
 		wan, _ := out()
 		addrs, _ := net.InterfaceAddrs()
 		here := fmt.Sprint(wan, addrs)
-		if here == seen { // it is asked at every route that comes
+		if here == seen { // the doorbell rings at every route that comes
 			return nil
 		}
 		seen = here
@@ -78,6 +92,7 @@ func setupLANGateway(doc *conf.Doc, tunName, tunAddr string, desk *names.Desk, o
 			end := netcfg.OnlyLANGateway(lans, tunSubnet.Addr())
 			undo = func() { end(); takeOut() }
 		}
+		lead()
 		return nil
 	}
 	ctx, stop := context.WithCancel(context.Background())
@@ -86,6 +101,7 @@ func setupLANGateway(doc *conf.Doc, tunName, tunAddr string, desk *names.Desk, o
 		stop()
 		return nil, err
 	}
+	apps.leads.Store(&lead)
 	done := make(chan struct{})
 	go func() { // a network comes later than this, as one by Wi-Fi does, or the way out is another
 		defer close(done)
@@ -100,7 +116,15 @@ func setupLANGateway(doc *conf.Doc, tunName, tunAddr string, desk *names.Desk, o
 			}
 		}
 	}()
-	return func() { stop(); <-done; undo() }, nil
+	return func() {
+		apps.leads.Store(nil)
+		stop()
+		<-done
+		leading.Lock()
+		defer leading.Unlock()
+		unlead()
+		undo()
+	}, nil
 }
 
 // asksByDesk says whether this machine has a resolver for the devices on lans that asks others

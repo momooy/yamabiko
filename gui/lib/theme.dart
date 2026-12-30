@@ -140,6 +140,7 @@ List<String> fontFallback(Lang l) => switch (l) {
       Lang.zh => const [
           'Segoe UI',
           '.AppleSystemUIFont',
+          ..._onLinux,
           'Microsoft YaHei UI',
           'Microsoft YaHei',
           'PingFang SC',
@@ -149,6 +150,7 @@ List<String> fontFallback(Lang l) => switch (l) {
       _ => const [
           'Segoe UI',
           '.AppleSystemUIFont',
+          ..._onLinux,
           'Yu Gothic UI',
           'Meiryo',
           'Hiragino Sans',
@@ -156,6 +158,15 @@ List<String> fontFallback(Lang l) => switch (l) {
           'Noto Sans CJK JP',
         ],
     };
+
+/// What its desktops are written in: Ubuntu's, GNOME's now and before, KDE's.
+const _onLinux = [
+  'Ubuntu Sans',
+  'Ubuntu',
+  'Adwaita Sans',
+  'Cantarell',
+  'Noto Sans'
+];
 
 /// The heaviest letters. Apple's Chinese and Japanese ones go no further than 600, and what the
 /// engine makes of those for 800 has gaps where strokes cross.

@@ -1124,6 +1124,13 @@ class _ComingsState extends State<Comings> {
                       child: Text(tr('Withdraw'))),
               ]),
             ),
+          if (widget.net.invitations.any((i) => i.lost == 'routers'))
+            Padding(
+              padding: const EdgeInsets.only(bottom: 10),
+              child: Text(lostWord('routers')!,
+                  style: TextStyle(
+                      fontSize: 12, height: 1.4, color: context.inkSoft)),
+            ),
           SizedBox(
             width: double.infinity,
             child: Wrap(

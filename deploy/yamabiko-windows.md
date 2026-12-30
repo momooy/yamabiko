@@ -67,9 +67,9 @@ passwords in it.
 
 ## Notes
 
-- **Routing.** Besides the split by address, yamabiko routes by application
-  (`[apps]`) and by name (rules in `route.rules`, and names sorted at the DNS
-  question; see the README).
+- **Routing.** Besides the split by address, yamabiko routes by program and by
+  name (rules in `route.rules`, and names sorted at the DNS question; see the
+  README).
 - **Routes go in through the IP Helper API.** One for each network kept direct,
   some 5,500 with `domestic = "cn"`, added and on exit removed by direct calls
   rather than `netsh`: 8,797 took a tenth of a second to add where `netsh` took

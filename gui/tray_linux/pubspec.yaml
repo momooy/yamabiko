@@ -1,0 +1,19 @@
+name: tray_linux
+description: The panel's icon in the tray of a Linux desktop, in the place of tray_manager's own, which needs libraries that many systems do not have.
+version: 1.0.0
+publish_to: 'none'
+
+environment:
+  sdk: '>=3.0.0 <4.0.0'
+  flutter: '>=3.3.0'
+
+dependencies:
+  flutter:
+    sdk: flutter
+
+flutter:
+  plugin:
+    implements: tray_manager
+    platforms:
+      linux:
+        pluginClass: TrayLinuxPlugin

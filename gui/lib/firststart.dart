@@ -42,7 +42,7 @@ class _FirstStartState extends State<FirstStart> {
   final _pasted = TextEditingController();
   final _home = TextEditingController();
   // On Windows that saves being asked for rights at every start after this one.
-  late bool _withSystem = widget.canStartWithSystem && !onMac;
+  late bool _withSystem = widget.canStartWithSystem && !onMac && !onLinux;
   bool _busy = false;
   String? _error;
 
@@ -131,7 +131,11 @@ class _FirstStartState extends State<FirstStart> {
                           textCapitalization: TextCapitalization.characters,
                           style: const TextStyle(fontSize: 13),
                           decoration: InputDecoration(
-                              labelText: tr('Home country'), counterText: ''),
+                              labelText: tr('Home country'),
+                              // In the field it is too long for it.
+                              floatingLabelBehavior:
+                                  FloatingLabelBehavior.always,
+                              counterText: ''),
                         ),
                       ),
                       const SizedBox(width: 14),
@@ -200,7 +204,7 @@ class WithSystem extends StatelessWidget {
                 onChanged: onChanged == null ? null : (v) => onChanged!(v!)),
             Flexible(
               child: Text(
-                  onMac
+                  onMac || onLinux
                       ? tr('Start with {system}', {'system': system})
                       : tr(
                           'Start with {system}, and ask for rights only this once',
